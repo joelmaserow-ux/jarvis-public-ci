@@ -1,0 +1,455 @@
+//! One request per user turn or completed group of tool results. A new client
+//! owns its own history, so switching provider or thinking mode cannot mix turns.
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+use futures::{FutureExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use super::{
+    Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig, anthropic, cli,
+    media, tools,
+    transport::{Events, Records, Transport, invalid_response, output},
+};
+use crate::control::Update;
+
+/// Longest image edge sent to Claude. Larger frames are downscaled first.
+const IMAGE_LIMIT: u32 = 1024;
+const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+
+fn attach_image(turn: &mut Vec<Value>, data: String) -> Result<(), ModelError> {
+    let last = turn.last_mut().ok_or_else(invalid_response)?;
+    let part = json!({"type":"image","source":{
+        "type":"base64","media_type":"image/jpeg","data":data
+    }});
+    if let Some(blocks) = last["content"].as_array_mut() {
+        blocks.push(part);
+    } else {
+        let text = last["content"].take();
+        last["content"] = json!([{"type":"text","text":text},part]);
+    }
+    Ok(())
+}
+
+/// What the brain reads when the user adds to the task it is already doing.
+pub(crate) fn steer_note(lines: &[String]) -> String {
+    format!(
+        "While you were working the user added (apply it to THIS task from your next step; do not start over): {}",
+        lines.join(" / ")
+    )
+}
+
+pub(crate) fn front_window_note(window: &crate::desktop::WindowInfo) -> String {
+    let title: String = window.title.chars().take(120).collect();
+    match &window.app {
+        Some(app) => format!("Window in front now: {title} ({app})"),
+        None => format!("Window in front now: {title}"),
+    }
+}
+
+fn attach_text(turn: &mut [Value], text: &str) -> Result<(), ModelError> {
+    let last = turn.last_mut().ok_or_else(invalid_response)?;
+    let part = json!({"type":"text","text":text});
+    if let Some(blocks) = last["content"].as_array_mut() {
+        blocks.push(part);
+    } else {
+        let old = last["content"].take();
+        last["content"] = json!([{"type":"text","text":old},part]);
+    }
+    Ok(())
+}
+
+fn prune_images(messages: &mut [Value]) {
+    const OMITTED: &str = "[prior screenshot omitted]";
+    for message in messages {
+        if let Some(Value::Array(blocks)) = message.get_mut("content") {
+            let before = blocks.len();
+            blocks.retain(|part| part["type"] != "image");
+            if blocks.len() < before && blocks.is_empty() {
+                blocks.push(json!({"type":"text","text":OMITTED}));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Chat {
+    /// None when the brain is Claude Code (`cli`).
+    transport: Option<Transport>,
+    cli: Option<Arc<cli::CliBrain>>,
+    model: String,
+    transcripts: Arc<TranscriptStore>,
+}
+
+#[derive(Default)]
+struct TranscriptStore {
+    sessions: Mutex<HashMap<String, Arc<Mutex<Transcript>>>>,
+}
+
+#[derive(Default)]
+struct Transcript {
+    messages: Vec<Value>,
+    pending: Vec<Call>,
+    results: Vec<Value>,
+    scene: tools::Scene,
+    seq: u64,
+    generation: Option<u64>,
+    completed: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Reply {
+    pub text: String,
+    pub calls: BTreeMap<u64, Call>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Call {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+impl Call {
+    pub fn args(&self) -> Result<Value, ModelError> {
+        serde_json::from_str(&self.arguments).map_err(|_| invalid_response())
+    }
+}
+
+impl Transcript {
+    fn enter(&mut self, generation: u64) -> Result<(), ModelError> {
+        if self
+            .generation
+            .is_some_and(|previous| previous > generation)
+        {
+            return Err(ModelError::Cancelled);
+        }
+        if self.generation != Some(generation) {
+            // A takeover invalidates unanswered tools. Never replay half a tool exchange.
+            self.messages.truncate(self.completed);
+            self.pending.clear();
+            self.results.clear();
+            self.generation = Some(generation);
+            self.scene.observation_id = None;
+            self.scene.revision = 0;
+        }
+        Ok(())
+    }
+
+    fn tool_results(
+        &mut self,
+        id: String,
+        result: Value,
+    ) -> Result<Option<Vec<Value>>, ModelError> {
+        let next = self
+            .pending
+            .get(self.results.len())
+            .filter(|call| call.id == id)
+            .ok_or_else(|| ModelError::Protocol("Unexpected tool result".into()))?;
+        let answer =
+            json!({"type":"tool_result","tool_use_id":next.id,"content":result.to_string()});
+        if self.results.len() + 1 < self.pending.len() {
+            self.results.push(answer);
+            return Ok(None);
+        }
+        let mut answers = self.results.clone();
+        answers.push(answer);
+        answers = vec![json!({"role":"user","content":answers})];
+        Ok(Some(answers))
+    }
+}
+
+impl Chat {
+    pub(super) fn new(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Self, ModelError> {
+        if profile.adapter != "anthropic" {
+            return Err(ModelError::Config("Unknown brain adapter".into()));
+        }
+        let transport = Transport::new(profile.endpoint_url()?, api_key, "x-api-key")?;
+        Ok(Self {
+            transport: Some(transport),
+            cli: None,
+            model: profile.model.as_deref().unwrap_or(DEFAULT_MODEL).to_owned(),
+            transcripts: Arc::default(),
+        })
+    }
+
+    /// The brain on the person's own Claude subscription (`claude -p`).
+    pub(super) fn cli(profile: &ProfileConfig) -> Result<Self, ModelError> {
+        Ok(Self {
+            transport: None,
+            cli: Some(Arc::new(cli::CliBrain::new(profile.model.as_deref())?)),
+            model: String::new(),
+            transcripts: Arc::default(),
+        })
+    }
+
+    async fn complete(
+        &self,
+        _ctx: &Ctx,
+        messages: &[Value],
+        turn: &[Value],
+        events: &Events<BrainEvent>,
+    ) -> Result<Reply, ModelError> {
+        if self.cli.is_some() {
+            return Err(ModelError::Config("Claude Code turns go through respond_cli".into()));
+        }
+        let transport = self.transport.as_ref().ok_or_else(|| ModelError::Config("No brain transport".into()))?;
+        let payload = json!({
+            "model":self.model, "stream":true,
+            "messages":messages.iter().chain(turn).collect::<Vec<_>>(),
+        });
+        let request = anthropic::request(transport, payload);
+        let mut records = Records::send(request).await?;
+        let mut reply = Reply::default();
+        while let Some(record) = records.next().await? {
+            let offset = reply.text.len();
+            let complete = anthropic::absorb(&mut reply, &record)?;
+            if reply.text.len() > offset {
+                events
+                    .emit(BrainEvent::TextDelta(reply.text[offset..].to_owned()))
+                    .await?;
+            }
+            if complete {
+                return Ok(reply);
+            }
+        }
+        if records.done && (!reply.text.is_empty() || !reply.calls.is_empty()) {
+            return Ok(reply);
+        }
+        Err(ModelError::Protocol(
+            "Chat stream ended before completion".into(),
+        ))
+    }
+
+    async fn respond(
+        &self,
+        ctx: &Ctx,
+        history: &mut Transcript,
+        turn: Vec<Value>,
+        scene: tools::Scene,
+        has_new_image: bool,
+        events: &Events<BrainEvent>,
+    ) -> Result<(), ModelError> {
+        if let Some(cli) = self.cli.clone() {
+            return Self::respond_cli(&cli, ctx, history, turn, scene, events).await;
+        }
+        let pruned = has_new_image.then(|| {
+            let mut messages = history.messages.clone();
+            prune_images(&mut messages);
+            messages
+        });
+        let reply = self
+            .complete(
+                ctx,
+                pruned.as_deref().unwrap_or(&history.messages),
+                &turn,
+                events,
+            )
+            .await?;
+        let assistant = anthropic::assistant(&reply)?;
+        // Validate the whole batch before publishing any action. Indices, not
+        // network fragment order, define the serialized command order.
+        let calls: Vec<Call> = reply.calls.into_values().collect();
+        let mut updates = Vec::<Update>::new();
+        for (index, call) in calls.iter().enumerate() {
+            if call.id.is_empty() || calls[..index].iter().any(|prior| prior.id == call.id) {
+                return Err(invalid_response());
+            }
+            updates.push(tools::update(&call.name, call.args()?)?);
+        }
+        history.scene = scene;
+        if let Some(pruned) = pruned {
+            history.messages = pruned;
+        }
+        history.messages.extend(turn);
+        history.messages.push(assistant);
+        history.pending = calls;
+        history.results.clear();
+        if history.pending.is_empty() {
+            history.completed = history.messages.len();
+            events.emit(BrainEvent::Finished).await?;
+        } else {
+            for (call, update) in history.pending.iter().zip(updates) {
+                events
+                    .emit(
+                        history
+                            .scene
+                            .event(ctx, &mut history.seq, call.id.clone(), update),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Chat {
+    /// Jarvis 1.4.0 (Joel 18 Dec 2026 11:12pm: "the tasks that need Claude are under 1.5 seconds or around
+    /// that"): each action is published the moment Claude has finished writing it, while the rest of the
+    /// reply is still streaming, instead of after the whole reply. Each call is validated on its own before
+    /// it goes out; a later bad call ends the task with an error after the earlier ones ran, exactly as if it
+    /// had come in the next reply. Tool results cannot race the stream: the input loop reads them only after
+    /// this returns, when `pending` holds every call.
+    async fn respond_cli(
+        cli: &cli::CliBrain,
+        ctx: &Ctx,
+        history: &mut Transcript,
+        turn: Vec<Value>,
+        scene: tools::Scene,
+        events: &Events<BrainEvent>,
+    ) -> Result<(), ModelError> {
+        history.scene = scene;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Call>();
+        let ask = cli.complete(&ctx.session_id, ctx.generation_id, &turn, tx);
+        let mut published: Vec<Call> = Vec::new();
+        let publish = async {
+            while let Some(call) = rx.recv().await {
+                if call.id.is_empty() || published.iter().any(|prior| prior.id == call.id) {
+                    return Err(invalid_response());
+                }
+                let update = tools::update(&call.name, call.args()?)?;
+                events
+                    .emit(history.scene.event(ctx, &mut history.seq, call.id.clone(), update))
+                    .await?;
+                published.push(call);
+            }
+            Ok::<(), ModelError>(())
+        };
+        let (reply, sent) = tokio::join!(ask, publish);
+        let reply = reply?;
+        sent?;
+        let assistant = anthropic::assistant(&reply)?;
+        // Claude Code keeps its own context; this copy is bookkeeping only, so old screenshots are dropped.
+        prune_images(&mut history.messages);
+        history.messages.extend(turn);
+        history.messages.push(assistant);
+        history.pending = published;
+        history.results.clear();
+        if !reply.text.is_empty() {
+            events.emit(BrainEvent::TextDelta(reply.text.clone())).await?;
+        }
+        if history.pending.is_empty() {
+            history.completed = history.messages.len();
+            events.emit(BrainEvent::Finished).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Brain for Chat {
+    fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+        let client = self.clone();
+        output(ctx.clone(), move |events| async move {
+            let session = client
+                .transcripts
+                .sessions
+                .lock()
+                .await
+                .entry(ctx.session_id.clone())
+                .or_default()
+                .clone();
+            let mut input = Box::pin(input.peekable());
+            let mut screen = None;
+            let mut steer: Vec<String> = Vec::new();
+            while let Some(item) = input.next().await {
+                let mut history = session.lock().await;
+                history.enter(ctx.generation_id)?;
+                let mut turn = match item {
+                    BrainInput::Observation {
+                        observation,
+                        scene_revision,
+                    } => {
+                        screen = Some((observation, scene_revision));
+                        continue;
+                    }
+                    BrainInput::Text(text) => {
+                        // Steering (Skydive parity #1, FOUNDER-RULE Joel 18 Dec 2026 9:51am: a running task
+                        // only stops when he says so): words that arrive while tool calls are still out join
+                        // the RUNNING task with the next tool results, never a new task.
+                        if !history.pending.is_empty() {
+                            steer.push(text);
+                            continue;
+                        }
+                        vec![json!({"role":"user","content":text})]
+                    }
+                    BrainInput::ToolResult { command_id, result } => {
+                        let Some(answers) = history.tool_results(
+                command_id,
+                            media::tool_result(result),
+                        )?
+                        else {
+                            continue;
+                        };
+                        let mut answers = answers;
+                        if !steer.is_empty() {
+                            attach_text(&mut answers, &steer_note(&steer))?;
+                            steer.clear();
+                        }
+                        answers
+                    }
+                    BrainInput::Audio(_) => {
+                        return Err(ModelError::Config(
+                            "Transcribe audio before sending it to a chat model".into(),
+                        ));
+                    }
+                };
+                // A ready observation may follow its prompt. Prefer the last
+                // preceding one and never wait on the next capture.
+                if screen.is_none()
+                    && let Some(Some(BrainInput::Observation { .. })) =
+                        input.as_mut().peek().now_or_never()
+                    && let Some(BrainInput::Observation {
+                        observation,
+                        scene_revision,
+                    }) = input.next().await
+                {
+                    screen = Some((observation, scene_revision));
+                }
+                let mut scene = history.scene;
+                let has_new_image = screen.is_some();
+                if let Some((o, revision)) = screen.take() {
+                    // 0.3.8 follow-the-window (Joel 18 Dec 2026: "message this person" in Discord went back to
+                    // Instagram): every screenshot names the window that is in front right now.
+                    if let Some(window) = &o.active_window {
+                        attach_text(&mut turn, &front_window_note(window))?;
+                    }
+                    scene.observation_id = Some(o.observation_id);
+                    scene.revision = revision;
+                    let image = media::jpeg(o.frame, IMAGE_LIMIT).await?;
+                    attach_image(&mut turn, image)?;
+                }
+                client
+                    .respond(&ctx, &mut history, turn, scene, has_new_image, &events)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::*;
+
+    // Skydive parity #1: words added mid-task ride along with the next tool results, not as a new task.
+    #[test]
+    fn steer_text_joins_the_tool_result_turn() {
+        let mut turn = vec![json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]})];
+        attach_text(&mut turn, &steer_note(&["use Discord".into(), "not Instagram".into()])).unwrap();
+        let blocks = turn[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        let text = blocks[1]["text"].as_str().unwrap();
+        assert!(text.contains("THIS task") && text.contains("use Discord / not Instagram"));
+    }
+
+    // 0.3.8 follow-the-window carried into Rust: the brain is told which app is in front on every screenshot.
+    #[test]
+    fn each_screenshot_names_the_window_in_front() {
+        let w = crate::desktop::WindowInfo { id: "1".into(), title: "#general - Discord".into(), app: Some("Discord.exe".into()), bounds: None };
+        assert_eq!(front_window_note(&w), "Window in front now: #general - Discord (Discord.exe)");
+    }
+}

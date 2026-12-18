@@ -1,0 +1,89 @@
+//! Interim transcription (Skydive parity #3): while someone is still talking, whisper reads the growing
+//! sentence about once a second so Jarvis can start early. Pure scheduling here; the engine runs whisper.
+
+use super::vad::FRAME;
+
+/// Work for the speech thread.
+#[derive(Debug, PartialEq)]
+pub enum Job {
+    Final(Vec<f32>),
+    Interim(Vec<f32>),
+    /// Jarvis 1.4.0: the reading at the first ~210 ms pause, i.e. the whole sentence so far as the person
+    /// stopped. A Claude task may start from it at once (Joel 18 Dec 2026 11:12pm).
+    Tail(Vec<f32>),
+}
+
+/// An interim reading is only worth it once there is something to read (1.5 s) ...
+pub const MIN_FRAMES: usize = 1_500 / 30;
+/// ... roughly once a second ...
+pub const EVERY_FRAMES: usize = 1_000 / 30;
+/// ... and not for long sentences, where each pass costs more and the final is near anyway (12 s).
+pub const MAX_FRAMES: usize = 12_000 / 30;
+
+const _: () = assert!(FRAME == 480);
+
+/// Decides when to ask for an interim reading.
+#[derive(Debug, Default)]
+pub struct Pacer {
+    since: usize,
+}
+
+impl Pacer {
+    /// Called once per 30 ms frame. `busy` is true while the speech thread still owes an earlier interim,
+    /// so readings never pile up and CPU stays bounded to one whisper pass at a time.
+    pub fn due(&mut self, talking: bool, buffered_frames: usize, busy: bool) -> bool {
+        if !talking {
+            self.since = 0;
+            return false;
+        }
+        self.since += 1;
+        if busy || self.since < EVERY_FRAMES || !(MIN_FRAMES..=MAX_FRAMES).contains(&buffered_frames) {
+            return false;
+        }
+        self.since = 0;
+        true
+    }
+}
+
+/// Drops every interim reading that a later job has made stale (a newer reading or the final sentence).
+pub fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
+    let last = jobs.len().saturating_sub(1);
+    jobs.into_iter()
+        .enumerate()
+        .filter(|(i, job)| !matches!(job, Job::Interim(_) | Job::Tail(_)) || *i == last)
+        .map(|(_, job)| job)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readings_come_about_once_a_second_after_the_first_second_and_a_half() {
+        let mut p = Pacer::default();
+        let mut at = Vec::new();
+        for frame in 1..=200 {
+            if p.due(true, frame, false) {
+                at.push(frame);
+            }
+        }
+        assert_eq!(at[0], MIN_FRAMES);
+        assert!(at.windows(2).all(|w| w[1] - w[0] == EVERY_FRAMES), "{at:?}");
+        assert!(*at.last().unwrap() <= MAX_FRAMES);
+    }
+
+    #[test]
+    fn nothing_is_asked_while_silent_or_while_a_reading_is_still_running() {
+        let mut p = Pacer::default();
+        assert!((1..100).all(|f| !p.due(false, f, false)));
+        assert!((50..120).all(|f| !p.due(true, f, true)), "busy thread must not be given more");
+    }
+
+    #[test]
+    fn stale_interims_are_dropped_but_finals_never_are() {
+        let jobs = vec![Job::Interim(vec![1.0]), Job::Interim(vec![2.0]), Job::Final(vec![3.0]), Job::Interim(vec![4.0])];
+        assert_eq!(coalesce(jobs), vec![Job::Final(vec![3.0]), Job::Interim(vec![4.0])]);
+        assert_eq!(coalesce(vec![Job::Final(vec![1.0]), Job::Final(vec![2.0])]).len(), 2);
+    }
+}

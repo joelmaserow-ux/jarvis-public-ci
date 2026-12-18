@@ -1,0 +1,157 @@
+use futures::{future::BoxFuture, stream::BoxStream};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::time::Instant;
+
+use crate::desktop::{NormPoint, Rect};
+
+mod boxmode;
+pub mod drawing;
+mod fake;
+mod layout;
+pub mod menu;
+pub mod pointerfx;
+mod native;
+mod render;
+#[cfg(target_os = "windows")]
+mod win32;
+
+pub use drawing::{SizeChange, Style, StyleChange};
+pub use fake::{FakeOverlay, NoopOverlay};
+pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
+pub use native::NativeOverlay;
+pub use menu::{MenuItem, PillView};
+pub use render::RenderedScene;
+
+/// The HUD for this machine: the native Win32 overlay.
+pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    platform_overlay_with_top_offset(DEFAULT_TOP_OFFSET)
+}
+
+pub fn platform_overlay_with_top_offset(
+    top_offset: u32,
+) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    Ok(std::sync::Arc::new(NativeOverlay::with_top_offset(
+        top_offset,
+    )?))
+}
+
+pub trait Overlay: Send + Sync {
+    fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>>;
+    fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>>;
+    /// Paired with restore_after_capture even if the capture itself fails.
+    fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>>;
+    fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>>;
+
+    /// What the pill should say about listening. Overlays without a voice display ignore it.
+    fn voice(&self, _view: VoiceView) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Whether Jarvis's box is in typing mode (true) or voice mode (false). Applies while the box is open.
+    fn input_mode(&self, _typing: bool) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Words just heard, shown on the pill for a few seconds and kept in the settings log.
+    fn heard(&self, _text: String) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Claude's reply, shown on the screen as a text item (never on the pill). Empty text removes it.
+    fn reply(&self, _text: String) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Restyle the on-screen text (colour and size).
+    fn style(&self, _change: StyleChange) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Facts the settings window shows.
+    fn settings_info(&self, _info: SettingsInfo) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Listening state as the pill draws it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoiceView {
+    pub listening: bool,
+    /// Speech is being heard or transcribed right now.
+    pub hearing: bool,
+    /// A short problem or progress line (microphone, model), shown in the pill's text field.
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsInfo {
+    pub hotkey_ok: bool,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    pub revision: u64,
+    /// Reference rectangle for normalized points on the annotation canvas.
+    pub bounds: Rect,
+    pub shapes: Vec<OverlayShape>,
+    pub pill: PillState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayShape {
+    Circle { center: NormPoint, radius_px: f64 },
+    Box { bounds: Rect },
+    Arrow { from: NormPoint, to: NormPoint },
+    Label { at: NormPoint, text: String },
+    /// Points at a spot: a ring and a dot.
+    Point { at: NormPoint },
+    /// Plain text written anywhere on the screen (top-left corner at the point).
+    Text { at: NormPoint, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PillState {
+    Ready,
+    Listening,
+    Running,
+    Paused,
+    Editing,
+    Reviewing(ReviewPrompt),
+    Terminated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPrompt {
+    pub review_id: u64,
+    pub summary: String,
+    pub deadline: Instant,
+    /// Goes ahead by itself at the deadline unless stopped (send, delete, purchase). False: needs a click.
+    pub auto: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayEvent {
+    StopClicked,
+    ConfirmClicked(u64),
+    CancelClicked(u64),
+    BeginEdit,
+    CancelEdit,
+    SubmitCommand(String),
+    ResumeClicked,
+    /// Ctrl+Space, a tap on the pill, or the menu item or settings button.
+    ToggleListen,
+    /// Ctrl+D while the box is open: switch between talking and typing.
+    SwitchMode,
+    /// Escape or losing focus in the typing box: close the box (the draft is kept).
+    CloseBox,
+    /// The menu's Quit.
+    Quit,
+    /// The person clicked the X on drawing number N (an index into `Scene::shapes`).
+    DismissShape(usize),
+}
+
+#[derive(Debug, Error)]
+pub enum OverlayError {
+    #[error("Overlay unavailable: {0}")]
+    Unavailable(String),
+    #[error("Overlay operation failed: {0}")]
+    Backend(String),
+}

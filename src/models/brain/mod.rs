@@ -1,0 +1,36 @@
+//! Claude is the only brain: Claude Code on the user's subscription by default (`claude-cli`), or the
+//! Anthropic Messages API when a routing file asks for it explicitly. It speaks the same
+//! streaming event contract to control as every other model role.
+mod anthropic;
+mod chat;
+mod cli;
+pub use cli::find_claude;
+pub(super) mod media;
+pub(super) mod tools;
+pub(super) mod transport;
+
+use std::sync::Arc;
+
+use super::{Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig};
+
+struct Disabled;
+
+impl Brain for Disabled {
+    fn open(&self, _: Ctx, _: Input<BrainInput>) -> Output<BrainEvent> {
+        Box::pin(futures::stream::once(async {
+            Err(ModelError::Unavailable(
+                "Claude Code is not installed or not signed in. Instant commands still work.".into(),
+            ))
+        }))
+    }
+}
+
+pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Arc<dyn Brain>, ModelError> {
+    if profile.adapter == "disabled" {
+        return Ok(Arc::new(Disabled));
+    }
+    if profile.adapter == "claude-cli" {
+        return Ok(Arc::new(chat::Chat::cli(profile)?));
+    }
+    Ok(Arc::new(chat::Chat::new(profile, api_key)?))
+}

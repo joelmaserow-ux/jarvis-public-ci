@@ -1,0 +1,321 @@
+"""Suite K (Joel 19 Dec 2026): Jarvis tested the way Joel uses it. SPOKEN (synthetic Australian voices from au-clips, plus
+Windows' US voices for K10), the real Claude Code through the public-CI relay (shim/claude-shim.cmd, no secret in this repo),
+real Chrome on a clean profile (remote debugging port only to READ tabs and scroll positions), real mouse and screen.
+One scenario per job: K_SCEN=1..12. Every scenario records last-word-to-first-action in seconds, raw and minus the measured
+US-to-Sydney hop to the relay (K_HOP). Typed input is used nowhere unless a scenario says so."""
+import json, os, struct, subprocess, sys, time, wave, urllib.request, glob, shutil
+
+J = None      # the jdrive module
+CDP = "http://127.0.0.1:9222"
+CLIPDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "au-clips")
+VOICES = ["en-AU-NatashaNeural", "en-AU-WilliamMultilingualNeural"]
+HOP = 0.0
+TIMES = []
+
+
+def clip(name, i=0):
+    return os.path.abspath(os.path.join(CLIPDIR, f"k_{name}__{VOICES[i % 2]}.wav"))
+
+
+def last_word_ms(wav):
+    with wave.open(wav) as w:
+        rate, raw = w.getframerate(), w.readframes(w.getnframes())
+    s = struct.unpack(f"<{len(raw)//2}h", raw)
+    v = [i for i in range(0, len(s), 160) if max(abs(x) for x in s[i:i+160]) > 800]
+    return 1000 * ((v[-1] + 160) if v else len(s)) / rate
+
+
+def tabs():
+    try:
+        return [t for t in json.load(urllib.request.urlopen(CDP + "/json", timeout=3)) if t.get("type") == "page"]
+    except Exception:
+        return []
+
+
+def cdp_eval(ws_url, expr):
+    from websockets.sync.client import connect
+    try:
+        with connect(ws_url, max_size=2**24, open_timeout=5) as ws:
+            ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": expr, "returnByValue": True}}))
+            return json.loads(ws.recv(timeout=5))["result"]["result"].get("value")
+    except Exception:
+        return None
+
+
+def tab_state():
+    out = []
+    for t in tabs():
+        u = t.get("url", "")
+        if u.startswith("http"):
+            out.append({"url": u, "title": t.get("title", ""), "scrollY": cdp_eval(t["webSocketDebuggerUrl"], "Math.round(window.scrollY)") or 0})
+    return out
+
+
+def is_recipe(t):
+    s = (t["url"] + " " + t["title"]).lower()
+    return any(w in s for w in ("recipe", "cookie", "cake", "chocolate", "brownie", "baking"))
+
+
+def hop_seconds():
+    """Measured WebSocket ping round trip from this runner (US) to the relay in Sydney: median of 7."""
+    from websockets.sync.client import connect
+    try:
+        with connect("wss://vantageaiadvisory.com/jarvis-relay/", open_timeout=15) as ws:
+            r = []
+            for _ in range(7):
+                t = time.time(); ws.ping().wait(5); r.append(time.time() - t)
+            r.sort(); return r[3]
+    except Exception as e:
+        print("hop measure failed", e); return 0.0
+
+
+class Ctx:
+    def __init__(self, J_):
+        self.J = J_; self.app = None; self.chrome = None
+        self.d = os.path.join(J_.WORK, "clips"); os.makedirs(self.d, exist_ok=True)
+
+    def start(self, chrome_first=True):
+        J = self.J
+        c = next((c for c in J.CHROME_EXES if os.path.exists(c)), None) or shutil.which("chrome")
+        self.chrome = subprocess.Popen([c, "--no-first-run", "--no-default-browser-check", "--start-maximized", "--disable-features=Translate",
+                                        "--remote-debugging-port=9222", "--remote-allow-origins=*", r"--user-data-dir=C:\chrome-k", "--new-window", "about:blank"])
+        time.sleep(6)
+        shim = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shim", "claude-shim.cmd"))
+        self.app = J.App("k", real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet")}, in_shots=True)
+        self.app.wait_ready()
+
+    def listen_on(self):
+        st = [d for _, ev, d in self.app.lines() if ev == "listen"]
+        if not st or st[-1] != "on":
+            k = self.app.mark(); self.J.ctrl_space(); self.app.wait("listen", "on", 10, after=k)
+
+    def speak(self, wav, wait_clip=True):
+        """Queue the clip on the microphone; returns (mark, last_word_at_ms_in_log)."""
+        self.listen_on()
+        k = self.app.mark(); self.app.say(wav)
+        r = self.app.wait("audio_clip", None, 30, after=k)
+        return k, (r[1] + last_word_ms(wav)) if r else None
+
+    def first_action_after(self, k, lw_ms, timeout=60):
+        """seconds from the last spoken word to the first on-screen action (log), raw and minus the hop."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            for ms, ev, d in self.app.lines()[k:]:
+                if ev in ("action", "reflex") and lw_ms is not None and ms >= lw_ms - 200:
+                    return (ms - lw_ms) / 1000
+            time.sleep(0.2)
+        return None
+
+    def timing(self, tag, secs):
+        TIMES.append({"scenario": tag, "last_word_to_first_action_s": None if secs is None else round(secs, 2),
+                      "minus_hop_s": None if secs is None else round(max(0, secs - HOP), 2), "hop_s": round(HOP, 3)})
+
+    def events(self, names, k=0):
+        return [(ms, ev, d) for ms, ev, d in self.app.lines()[k:] if ev in names]
+
+    def stop(self):
+        if self.app:
+            self.app.stop()
+            for src, dst in ((self.app.log_path, "k-events.log"),):
+                try: shutil.copy(src, os.path.join(self.J.OUT, dst))
+                except OSError: pass
+        if self.chrome:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.chrome.pid)], capture_output=True)
+        subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], capture_output=True)
+
+
+def wait_recipes(timeout=240, need_scroll=250):
+    t0 = time.time(); st = []
+    while time.time() - t0 < timeout:
+        st = tab_state(); good = [t for t in st if is_recipe(t) and t["scrollY"] >= need_scroll]
+        if len(good) >= 2: return True, st, time.time() - t0
+        time.sleep(2)
+    return False, st, time.time() - t0
+
+
+def brief(st):
+    return [(t["url"][:60], t["scrollY"]) for t in st]
+
+
+def colour_stats(J):
+    rect = (0, 0, J.SW, J.SH)
+    red = J.count_colour(rect, lambda r, g, b: r > 200 and g < 70 and b < 70)
+    blue = J.count_colour(rect, lambda r, g, b: b > 200 and r < 70 and g < 130)
+    green = J.count_colour(rect, lambda r, g, b: g > 170 and r < 90 and b < 90)
+    return red, blue, green
+
+
+def centroid_red(J):
+    import mss, numpy as np
+    return None
+
+
+# ------------------------------------------------------------------ scenarios (each returns nothing; uses J.record)
+def s1(c, J):
+    k, lw = c.speak(clip("recipes", 0))
+    a = c.first_action_after(k, lw); c.timing("K1", a)
+    ok, st, took = wait_recipes()
+    J.record("K1 two recipes in two tabs, both scrolled to the recipe (spoken, AU voice)", ok, f"{brief(st)} took={took:.0f}s", [J.shot("k1")])
+    J.record("K12/K1 last word to first action (bar 1.5 s, max 2 s; raw and minus hop)", a is not None and a - HOP < 2.0, f"raw={a} hop={HOP:.2f}")
+
+
+def count_drawn(c):
+    r = [d for ms, ev, d in c.app.lines() if ev == "drawings"]
+    return r[-1] if r else ""
+
+
+def s2(c, J):
+    k, lw = c.speak(clip("rocket", 1))
+    a = c.first_action_after(k, lw); c.timing("K2", a)
+    time.sleep(30)
+    r1, b1, _ = colour_stats(J); J.shot("k2-a"); time.sleep(3); r2, b2, _ = colour_stats(J); s = J.shot("k2-b")
+    removed = c.events(("drawing_removed",), k)
+    time.sleep(10); r3, b3, _ = colour_stats(J)
+    J.record("K2 rocket drawn with red body and blue fins, filled", r1 > 400 and b1 > 200, f"red={r1} blue={b1} drawings={count_drawn(c)}")
+    J.record("K2 the rocket moves (animated launch)", abs(r2 - r1) > 40 or abs(b2 - b1) > 40 or len(c.events(("drawings", "action"), k)) > 6, f"red {r1}->{r2} blue {b1}->{b2}", [s])
+    J.record("K2 the drawing is still there afterwards (no removal, colours present 10 s later)", not removed and r3 + b3 > 300, f"removed={len(removed)} red={r3} blue={b3}")
+
+
+def s3(c, J):
+    k, lw = c.speak(clip("recipes", 0)); a = c.first_action_after(k, lw); c.timing("K3", a)
+    time.sleep(7)
+    k2, lw2 = c.speak(clip("addon", 1)); a2 = c.first_action_after(k2, lw2, 30)
+    sessions = len(c.events(("session",), k)); stops = len(c.events(("stop_task",), k))
+    ok, st, took = wait_recipes(240)
+    t0 = time.time(); yt = False
+    while time.time() - t0 < 120 and not yt:
+        yt = any("youtube.com" in t["url"] for t in tab_state()); time.sleep(2)
+    J.record("K3 the first task still finishes after the add-on", ok, f"{brief(st)}", [J.shot("k3")])
+    J.record("K3 the add-on ('and after that open YouTube') runs afterwards", yt, f"{brief(tab_state())}")
+    J.record("K3 nothing restarted (no stop, one session)", stops == 0 and sessions <= 1, f"stop_task={stops} session events={sessions}")
+
+
+def s4(c, J):
+    seen = set(); k, lw = c.speak(clip("insta", 0)); a = c.first_action_after(k, lw); c.timing("K4", a)
+    t0 = time.time(); yt = False
+    while time.time() - t0 < 90:
+        for t in tab_state():
+            if "instagram" in t["url"]: seen.add(t["url"])
+            if "youtube.com" in t["url"]: yt = True
+        if yt and time.time() - t0 > 20: break
+        time.sleep(1)
+    J.record("K4 'open Instagram, actually no, open YouTube' opens only YouTube", yt and not seen, f"youtube={yt} instagram urls seen={sorted(seen)}", [J.shot("k4")])
+
+
+def s5(c, J):
+    k, lw = c.speak(clip("recipes", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(6)
+    k2, lw2 = c.speak(clip("dontdo", 0))
+    t0 = time.time(); stop = None
+    while time.time() - t0 < 15 and stop is None:
+        for ms, ev, d in c.app.lines()[k2:]:
+            if ev == "stop_task": stop = ms
+        time.sleep(0.1)
+    after = (stop - lw2) / 1000 if stop and lw2 else None
+    n0 = len(c.events(("action",), k)); time.sleep(10); n1 = len(c.events(("action",), k))
+    J.record("K5 'actually, don't do that' stops within 1 s of the last word", after is not None and after < 1.0, f"stop_task after last word = {after}")
+    J.record("K5 nothing more happens after the stop", n1 - n0 <= 1, f"actions in the 10 s after: {n1 - n0}", [J.shot("k5")])
+
+
+def s6(c, J):
+    k, lw = c.speak(clip("recipes", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(8)
+    k2, lw2 = c.speak(clip("pause", 1)); time.sleep(4); m = c.app.mark(); time.sleep(6)
+    idle = len(c.events(("action",), m)) == 0
+    J.record("K6 voice 'pause' pauses (no actions for 6 s)", idle, f"actions while paused={len(c.events(('action',), m))} last status={[d for _,e,d in c.app.lines() if e in ('view','heard')][-2:]}", [J.shot("k6-paused")])
+    k3, lw3 = c.speak(clip("resume", 0)); time.sleep(10)
+    voice_ok = len(c.events(("action",), k3)) > 0
+    if not voice_ok:
+        r = J.find_window("Jarvis pill") if hasattr(J, "find_window") else None
+        rect = (r[1] if r else None)
+        if rect: J.click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+        time.sleep(10)
+    ok, st, took = wait_recipes(200)
+    J.record("K6 voice 'resume' carries on", voice_ok, "actions after the spoken Resume" if voice_ok else "no action after spoken Resume (button fallback tried at the pill centre)")
+    J.record("K6 after resume the task finishes (same task, both recipes scrolled)", ok, f"{brief(st)}", [J.shot("k6-end")])
+
+
+def s7(c, J):
+    k, lw = c.speak(clip("green", 0)); c.timing("K7", c.first_action_after(k, lw)); time.sleep(20)
+    _, _, g1 = colour_stats(J); J.shot("k7-drawn")
+    k2, lw2 = c.speak(clip("undo", 1)); time.sleep(15)
+    _, _, g2 = colour_stats(J)
+    J.record("K7 a green circle is drawn", g1 > 300, f"green px={g1} {count_drawn(c)}")
+    J.record("K7 'undo that' removes it", g1 > 300 and g2 < g1 * 0.3, f"green px {g1}->{g2}", [J.shot("k7-undone")])
+
+
+def s8(c, J):
+    k, lw = c.speak(clip("recipes", 1)); c.timing("K8", c.first_action_after(k, lw)); time.sleep(10)
+    J.move(50, 50); J.move(J.SW - 80, J.SH // 2); time.sleep(0.3); J.key_combo(0x11, 0x09); time.sleep(0.5)   # Ctrl+Tab
+    J.move(J.SW // 2, J.SH // 2)
+    ok, st, took = wait_recipes(300)
+    J.record("K8 the test moves the mouse and switches the tab mid-task, the task still finishes", ok, f"{brief(st)} took={took:.0f}s", [J.shot("k8")])
+
+
+def s9(c, J):
+    k, lw = c.speak(clip("recipes", 0)); c.timing("K9", c.first_action_after(k, lw))
+    ok, st, _ = wait_recipes(240)
+    before = [t["scrollY"] for t in st]
+    k2, lw2 = c.speak(clip("more", 1)); time.sleep(15); after = [t["scrollY"] for t in tab_state()]
+    J.record("K9 'scroll down a bit more' scrolls the recipe on from where it was", ok and sum(after) > sum(before) + 100, f"{before} -> {after}")
+    k3, lw3 = c.speak(clip("understand", 0)); time.sleep(20)
+    txt = " ".join(d for ms, ev, d in c.app.lines()[k3:] if ev in ("brain_text", "view", "heard")).lower()
+    J.record("K9 'do you understand the task?' is answered about the recipe task", any(w in txt for w in ("recipe", "cake", "cookie", "tab")), txt[:300], [J.shot("k9")])
+
+
+def s10(c, J):
+    import itertools
+    cases = [("chrome1", 0), ("chrome1", 1), ("chrome2", 0), ("chrome2", 1), ("chrome3", 0), ("chrome3", 1)]
+    bad = []; heard_all = []
+    for name, v in cases:
+        k, lw = c.speak(clip(name, v)); r = c.app.wait("heard", None, 30, after=k)
+        h = (r[2] if r else "").lower(); heard_all.append((name, VOICES[v][3:8], h))
+        if "chrome" not in h or "crime" in h: bad.append((name, VOICES[v][3:8], h))
+        time.sleep(2)
+    # US Windows voice (SAPI) saying the same, to compare with the Australian ones
+    w = os.path.join(c.d, "us_chrome.wav")
+    ps = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; try { $s.SelectVoice('Microsoft David Desktop') } catch {}; "
+          "$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+          f"$s.SetOutputToWaveFile('{w}', $f); $s.Speak('Open Chrome.'); $s.Dispose()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    k, lw = c.speak(w); r = c.app.wait("heard", None, 30, after=k); h = (r[2] if r else "").lower(); heard_all.append(("us", "David", h))
+    if "chrome" not in h or "crime" in h: bad.append(("us", "David", h))
+    J.record("K10 Australian and US voices: 'Chrome' is heard as Chrome, never 'crime'", not bad, f"heard={heard_all} bad={bad}", [J.shot("k10")])
+
+
+def s11(c, J):
+    k, lw = c.speak(clip("drawsomething", 0)); c.timing("K11", c.first_action_after(k, lw, 20)); time.sleep(12)
+    asked = [d for ms, ev, d in c.app.lines()[k:] if ev in ("brain_text", "view") and "?" in d]
+    r0 = colour_stats(J)
+    k2, lw2 = c.speak(clip("arocket", 1)); time.sleep(40); r, b, g = colour_stats(J)
+    J.record("K11 Jarvis asks what to draw", bool(asked), str(asked[:2]))
+    J.record("K11 answering 'a rocket' draws a rocket", len(c.events(("drawings",), k2)) > 0 or r + b > r0[0] + r0[1] + 400, f"colours before={r0} after={(r, b, g)} {count_drawn(c)}", [J.shot("k11")])
+
+
+def s12(c, J):
+    res = []
+    for i in range(3):
+        k, lw = c.speak(clip("wiki", i)); a = c.first_action_after(k, lw, 40); c.timing(f"K12.{i+1}", a); res.append(a)
+        time.sleep(12)
+    good = [a for a in res if a is not None]
+    med = sorted(good)[len(good) // 2] if good else None
+    J.record("K12 last word to first action, median of 3 (bar 1.5 s, 2 s max; raw)", med is not None and med < 2.0, f"raw={res} median={med} (aim 1.5)")
+    J.record("K12 same, minus the measured US-to-Sydney hop", med is not None and med - HOP < 1.5, f"hop={HOP:.2f}s minus_hop={None if med is None else round(med - HOP, 2)}")
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12}
+
+
+def run(Jmod):
+    global HOP
+    n = int(os.environ.get("K_SCEN", "1"))
+    HOP = hop_seconds()
+    c = Ctx(Jmod)
+    try:
+        c.start()
+        SC[n](c, Jmod)
+    finally:
+        c.stop()
+        try:
+            shutil.copy(r"C:\jarvis-relay\relay-rtt.log", os.path.join(Jmod.OUT, "relay-rtt.log"))
+        except OSError:
+            pass
+        json.dump({"scenario": n, "hop_s": HOP, "timings": TIMES}, open(os.path.join(Jmod.OUT, f"k{n}-timings.json"), "w"), indent=1)

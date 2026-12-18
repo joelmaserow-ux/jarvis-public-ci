@@ -1,0 +1,242 @@
+//! The Windows voice app loop: Ctrl+Space and pill taps toggle listening, whisper turns speech into
+//! text, the local command router runs first, and anything it does not know goes to Claude.
+//! Listening continues until "dismiss Jarvis" or "you are dismissed".
+
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::{Duration, Instant}};
+
+use futures::StreamExt;
+use jarvis::{
+    audio::{self, AudioBackend},
+    commands::exec::{self, Outcome},
+    control::{ControlError, ControlHandle, SessionEvent, SessionState},
+    desktop::DesktopBackend,
+    overlay::{Overlay, OverlayEvent, SettingsInfo},
+    voice::{
+        controller::{Controller, Effect, Input},
+        VoiceEvent,
+        engine::Engine,
+        model,
+    },
+};
+use tokio::sync::{broadcast::error::RecvError, mpsc};
+
+use super::Error;
+
+pub struct VoiceApp {
+    overlay: Arc<dyn Overlay>,
+    desktop: Arc<dyn DesktopBackend>,
+    audio: Arc<dyn AudioBackend>,
+}
+
+impl VoiceApp {
+    pub fn new(overlay: Arc<dyn Overlay>, desktop: Arc<dyn DesktopBackend>) -> Result<Self, Error> {
+        Ok(Self { overlay, desktop, audio: audio::platform_audio()? })
+    }
+}
+
+fn model_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let over = std::env::var_os("JARVIS_MODEL").map(PathBuf::from);
+    model::find_model(exe.parent()?, over.as_deref(), |p| p.is_file())
+}
+
+/// "Stopped" is a terminal state upstream. For a voice assistant it only means the task stopped, so
+/// go back to Ready shortly after.
+fn resume_soon(control: &ControlHandle) {
+    let control = control.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = control.resume().await;
+    });
+}
+
+pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>) -> Result<(), Error> {
+    let model = model_path();
+    let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
+    let engine = Engine::start(model.clone(), app.audio.clone(), voice_tx);
+    let _ = app
+        .overlay
+        .settings_info(SettingsInfo { hotkey_ok: false, model: model::describe(model.as_deref()) })
+        .await;
+    let mut session = control.events().await?;
+    let mut overlay_events = app.overlay.events();
+    let mut controller = Controller::new();
+    eprintln!("Jarvis is ready. Press Ctrl+Space or tap the pill to talk. Say \"dismiss Jarvis\" to stop listening.");
+    if let Some(text) = prompt {
+        control.command(text).await?;
+    }
+    // Test hook (CI only, needs JARVIS_TEST_LOG): "<ms>|<words>" adds words mid-task the way the voice path does.
+    if jarvis::testhook::enabled()
+        && let Ok(spec) = std::env::var("JARVIS_TEST_STEER")
+        && let Some((ms, words)) = spec.split_once('|')
+        && let Ok(ms) = ms.parse::<u64>()
+    {
+        let control = control.clone();
+        let words = words.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            jarvis::testhook::log_always("steer", &words);
+            let _ = control.command(words).await;
+        });
+    }
+    let mut inputs: VecDeque<Input> = VecDeque::new();
+    // Claude's reply, shown as a text item on the drawing layer (never on the pill, and the layer is kept out
+    // of screenshots, so a changing reply cannot trip the Confirm drift check). Pieces that arrive close
+    // together are one reply; a longer gap starts a new one.
+    let mut reply = String::new();
+    let mut reply_at: Option<Instant> = None;
+    // Self-update (Joel 18 Dec 2026): a checked update installs only after Jarvis has sat unused for a while.
+    let updates = crate::selfupdate::spawn_checker();
+    let mut last_used = Instant::now();
+    let mut task_busy = false;
+    let mut update_tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => break,
+            _ = update_tick.tick() => {
+                let staged = updates.borrow().clone();
+                if let Some(staged) = staged
+                    && !task_busy
+                    && last_used.elapsed() >= crate::selfupdate::idle_needed()
+                {
+                    let _ = app.overlay.heard(format!("Updating Jarvis to {}...", staged.version)).await;
+                    match crate::selfupdate::install_now(&staged) {
+                        Ok(()) => break,
+                        Err(e) => {
+                            eprintln!("Jarvis: update {} not installed: {e}", staged.version);
+                            jarvis::testhook::log_always("update_error", &e);
+                            last_used = Instant::now() + Duration::from_secs(3600);
+                        }
+                    }
+                }
+                continue;
+            }
+            event = overlay_events.next() => match event {
+                Some(Ok(OverlayEvent::ToggleListen)) => {
+                    jarvis::testhook::log_always("toggle", "overlay");
+                    inputs.push_back(Input::Toggle)
+                }
+                Some(Ok(OverlayEvent::SwitchMode)) => inputs.push_back(Input::SwitchMode),
+                Some(Ok(OverlayEvent::CloseBox)) => inputs.push_back(Input::Close),
+                Some(Ok(OverlayEvent::SubmitCommand(text))) => {
+                    jarvis::testhook::log_always("typed_sent", &text);
+                    inputs.push_back(Input::Typed(text))
+                }
+                Some(Ok(OverlayEvent::Quit)) | None => break,
+                Some(Ok(OverlayEvent::StopClicked)) => {
+                    jarvis::testhook::log_always("stop_clicked", "pill");
+                    resume_soon(control)
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => eprintln!("{error}"),
+            },
+            Some(event) = voice_rx.recv() => {
+                jarvis::testhook::log_always("voice", format!("{event:?}"));
+                inputs.push_back(Input::Voice(event))
+            }
+            event = session.recv() => match event {
+                Ok(SessionEvent::Text(delta)) => {
+                    jarvis::testhook::log_always("brain_text", &delta);
+                    eprint!("{delta}");
+                    if reply_at.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+                        reply.clear();
+                    }
+                    // Claude Code replies arrive as whole sentences; 1.3.0 showed "...page.Waiting for...".
+                    if reply.ends_with(['.', '!', '?', '…']) && delta.starts_with(|c: char| c.is_alphanumeric()) {
+                        reply.push(' ');
+                    }
+                    reply.push_str(&delta);
+                    reply_at = Some(Instant::now());
+                    let _ = app.overlay.reply(reply.clone()).await;
+                }
+                Ok(SessionEvent::Error(reason)) => {
+                    jarvis::testhook::log_always("brain_error", &reason);
+                    eprintln!("{reason}");
+                    // Skydive parity #13: a plan limit is never a silent fail; it shows on the pill with its reset.
+                    if reason.contains("Claude plan is out of usage") {
+                        jarvis::testhook::log_always("usage_notice", &reason);
+                        let _ = app.overlay.heard(reason.clone()).await;
+                    }
+                }
+                Ok(SessionEvent::State(SessionState::Terminated)) => {
+                    task_busy = false;
+                    jarvis::testhook::log_always("session", "Terminated");
+                    resume_soon(control)
+                }
+                Ok(SessionEvent::State(state)) => {
+                    task_busy = !matches!(state, SessionState::Ready | SessionState::Terminated);
+                    jarvis::testhook::log_always("session", format!("{state:?}"))
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            },
+        }
+        // Every event except the update tick (which `continue`s) counts as Jarvis being in use.
+        last_used = Instant::now();
+        while let Some(input) = inputs.pop_front() {
+            // Skydive parity #3: anything done from an interim reading is logged as early (the sentence is not over).
+            let early = matches!(&input, Input::Voice(VoiceEvent::Partial(_) | VoiceEvent::Tail(_)));
+            for effect in controller.handle(input, Instant::now()) {
+                match effect {
+                    Effect::Listen(on) => jarvis::testhook::log_always("listen", if on { "on" } else { "off" }),
+                    Effect::Mic(on) => {
+                        jarvis::testhook::log_always("mic", if on { "on" } else { "off" });
+                        engine.set_listening(on)
+                    }
+                    Effect::Mode(typing) => {
+                        let _ = app.overlay.input_mode(typing).await;
+                    }
+                    Effect::Note(note) => {
+                        jarvis::testhook::log_always("ignored", &note);
+                        let _ = app.overlay.heard(note).await;
+                    }
+                    Effect::View(view) => {
+                        let _ = app.overlay.voice(view).await;
+                    }
+                    Effect::Heard(text) => {
+                        jarvis::testhook::log_always("heard", &text);
+                        let _ = app.overlay.heard(text).await;
+                    }
+                    Effect::StopTask => {
+                        jarvis::testhook::log_always("stop_task", if early { "early" } else { "voice" });
+                        let _ = control.stop().await;
+                        resume_soon(control);
+                    }
+                    Effect::Fast(fast, text) => match {
+                        if early {
+                            jarvis::testhook::log_always("early", format!("fast {fast:?}"));
+                        }
+                        jarvis::testhook::log_always("fast", format!("{fast:?}"));
+                        exec::run(&*app.desktop, &fast).await
+                    } {
+                        Outcome::Done => inputs.push_back(Input::FastDone(fast)),
+                        Outcome::NoSuchApp(_) | Outcome::Failed(_) => inputs.push_back(Input::FastMissed(text)),
+                        Outcome::Blocked(why) => {
+                            eprintln!("Not done: {why}");
+                            let _ = app.overlay.heard(format!("Not done: {why}")).await;
+                        }
+                    },
+                    Effect::Claude(text) => match {
+                        if early {
+                            jarvis::testhook::log_always("early", format!("task {text}"));
+                        }
+                        match jarvis::control::reflex_url(&text) {
+                            Some(url) => jarvis::testhook::log_always("reflex", &url),
+                            None => jarvis::testhook::log_always("claude", &text),
+                        }
+                        control.command(text).await
+                    } {
+                        Ok(()) => {}
+                        Err(ControlError::Blocked(_)) => {
+                            let _ = app.overlay.heard("Paused. Tap Resume on the pill.".into()).await;
+                        }
+                        Err(error) => eprintln!("{error}"),
+                    },
+                }
+            }
+        }
+    }
+    engine.set_listening(false);
+    Ok(())
+}

@@ -1,0 +1,1191 @@
+//! Single owner for native windows. Present/hide/restore acknowledgements are
+//! sent only after the platform call completes, including server round trips.
+
+use std::{sync::mpsc, thread, time::Duration};
+use tiny_skia::Pixmap;
+use tokio::sync::{broadcast, oneshot};
+
+use crate::settings::{self, Settings, Shortcut};
+
+use super::{
+    boxmode,
+    menu::{self, MenuItem, SettingsHit},
+    render::Renderer,
+    *,
+};
+
+#[cfg(test)]
+mod tests;
+
+type ResultOf<T> = Result<T, OverlayError>;
+
+pub(super) trait Surfaces {
+    fn capture_excluded(&self) -> ResultOf<bool> {
+        Ok(false)
+    }
+    fn workspace(&self) -> ResultOf<Rect>;
+    /// The physical display hosting the Pill. Defaults to the whole
+    /// workspace; platforms with several displays report the primary one
+    /// so docking never lands in dead space between displays.
+    fn pill_dock(&self) -> ResultOf<Rect> {
+        self.workspace()
+    }
+    /// Extra backing pixels reserved below display cutouts or the menu bar
+    /// above `pill_dock()`.
+    fn pill_top_inset(&self) -> ResultOf<u32> {
+        Ok(0)
+    }
+    fn draw(
+        &mut self,
+        canvas: Option<&Pixmap>,
+        pill: &Pixmap,
+        workspace: Rect,
+        pill_bounds: Rect,
+    ) -> ResultOf<()>;
+    fn set_visible(&mut self, visible: bool) -> ResultOf<()>;
+    fn set_editing(&mut self, editing: bool) -> ResultOf<()>;
+    fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
+
+    /// Mouse position and left button state in virtual-desktop pixels, for menu hover and for
+    /// closing the menu on an outside click.
+    fn pointer(&self) -> Option<Pointer> {
+        None
+    }
+    /// Work area (display minus taskbar) of the display nearest a point.
+    fn work_area_at(&self, _x: i32, _y: i32) -> ResultOf<Rect> {
+        self.pill_dock()
+    }
+    fn show_menu(&mut self, _image: &Pixmap, _bounds: Rect) -> ResultOf<()> {
+        Ok(())
+    }
+    fn hide_menu(&mut self) -> ResultOf<()> {
+        Ok(())
+    }
+    fn show_settings(&mut self, _image: &Pixmap, _bounds: Rect) -> ResultOf<()> {
+        Ok(())
+    }
+    fn hide_settings(&mut self) -> ResultOf<()> {
+        Ok(())
+    }
+    /// Registers Ctrl+D while Jarvis's box is open and releases it when it closes, so no other app loses it.
+    fn set_box_hotkey(&mut self, _on: bool) -> ResultOf<()> {
+        Ok(())
+    }
+    /// The drawing layer: a workspace-sized image of every drawing, click-through. `None` hides it.
+    fn draw_drawings(&mut self, _image: Option<&Pixmap>, _workspace: Rect) -> ResultOf<()> {
+        Ok(())
+    }
+    /// The small X chip over a hovered drawing (the only part of the drawing layer that takes clicks).
+    fn show_x(&mut self, _image: &Pixmap, _bounds: Rect) -> ResultOf<()> {
+        Ok(())
+    }
+    /// Draw (or with None remove) the companion pointer picture at its desktop bounds.
+    fn draw_pointer(&mut self, _image: Option<(&Pixmap, Rect)>) -> ResultOf<()> {
+        Ok(())
+    }
+    fn hide_x(&mut self) -> ResultOf<()> {
+        Ok(())
+    }
+    /// Whether the open shortcut was registered as a global hotkey.
+    fn hotkey_registered(&self) -> bool {
+        false
+    }
+    /// Move the global hotkey to another shortcut at once. On failure the old one stays and the text says why.
+    fn set_shortcut(&mut self, _shortcut: Shortcut) -> Result<(), String> {
+        Ok(())
+    }
+    /// The shortcut actually registered (the saved one, or Ctrl+Space when that was refused).
+    fn active_shortcut(&self, saved: Shortcut) -> Shortcut {
+        saved
+    }
+    /// A plain sentence when the saved shortcut could not be used at start up.
+    fn hotkey_note(&self) -> Option<String> {
+        None
+    }
+    /// Give the settings window the keyboard (for typing the instructions), or let go of it.
+    fn focus_settings(&mut self, _on: bool) -> ResultOf<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pointer {
+    pub x: i32,
+    pub y: i32,
+    pub left_down: bool,
+}
+
+pub(super) enum UiInput {
+    Click(i32, i32),
+    Text(String),
+    Backspace,
+    Enter,
+    Escape,
+    FocusLost,
+    Redraw,
+    /// Right click on the pill, at this screen position.
+    RightClick(i32, i32),
+    /// The pill was dragged and dropped with its top-left corner here.
+    Dragged(i32, i32),
+    /// Ctrl+Space (WM_HOTKEY delivered to the overlay thread).
+    Hotkey,
+    /// Ctrl+D (only registered while the box is open).
+    SwitchMode,
+    /// Click inside the menu window, local pixels.
+    MenuClick(i32, i32),
+    /// Click inside the settings window, local pixels.
+    SettingsClick(i32, i32),
+    /// Click on the X chip of the hovered drawing.
+    DrawingX,
+}
+
+/// Jarvis 1.2.0 (CI suite G, 18 Dec 2026): a shortcut press in the first ~2 s after launch, before Jarvis's
+/// main loop subscribes, was broadcast to nobody and lost. A listen toggle sent with no subscriber is kept
+/// (at most 4) and handed to the first stream, so a press right after launch still opens listening.
+#[derive(Clone)]
+pub(super) struct Events(
+    broadcast::Sender<Result<OverlayEvent, String>>,
+    std::sync::Arc<std::sync::Mutex<Vec<OverlayEvent>>>,
+);
+
+impl Default for Events {
+    fn default() -> Self {
+        Self(broadcast::channel(64).0, Default::default())
+    }
+}
+
+impl Events {
+    pub(super) fn send(&self, event: OverlayEvent) {
+        let mut early = self.1.lock().unwrap();
+        if self.0.receiver_count() == 0 && matches!(event, OverlayEvent::ToggleListen) {
+            if early.len() < 4 {
+                early.push(event);
+            }
+            return;
+        }
+        drop(early);
+        let _ = self.0.send(Ok(event));
+    }
+
+    pub(super) fn stream(&self) -> BoxStream<'static, ResultOf<OverlayEvent>> {
+        // Subscribe and take the kept presses under the same lock, so none is lost or repeated.
+        let (rx, early) = {
+            let mut early = self.1.lock().unwrap();
+            (self.0.subscribe(), std::mem::take(&mut *early))
+        };
+        let early = futures::stream::iter(early.into_iter().map(Ok::<_, OverlayError>));
+        let live = futures::stream::unfold(rx, |mut rx| async move {
+            let item = match rx.recv().await {
+                Ok(value) => value.map_err(OverlayError::Backend),
+                Err(broadcast::error::RecvError::Closed) => return None,
+                Err(error) => Err(OverlayError::Backend(error.to_string())),
+            };
+            Some((item, rx))
+        });
+        Box::pin(futures::StreamExt::chain(early, live))
+    }
+}
+
+enum Command {
+    Present(Scene),
+    Hide,
+    Restore,
+    Voice(VoiceView),
+    Heard(String),
+    Mode(bool),
+    Info(SettingsInfo),
+    Reply(String),
+    Style(StyleChange),
+}
+
+type Request = (Command, oneshot::Sender<ResultOf<()>>);
+
+pub struct NativeOverlay {
+    requests: Option<mpsc::Sender<Request>>,
+    events: Events,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+fn closed() -> OverlayError {
+    OverlayError::Unavailable("overlay thread".into())
+}
+
+impl NativeOverlay {
+    pub fn new() -> ResultOf<Self> {
+        Self::with_top_offset(DEFAULT_TOP_OFFSET)
+    }
+
+    pub fn with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            Self::start(win32::Windows::new, top_offset, true)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = top_offset;
+            Err(OverlayError::Unavailable(
+                "The Jarvis overlay is Windows only".into(),
+            ))
+        }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn start<S: Surfaces + 'static>(
+        create: fn() -> ResultOf<S>,
+        top_offset: u32,
+        voice_mode: bool,
+    ) -> ResultOf<Self> {
+        let (ready, started) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel::<Request>();
+        let events = Events::default();
+        let sink = events.clone();
+        let worker = thread::Builder::new()
+            .name("jarvis-overlay".into())
+            .spawn(move || {
+                let windows = match create() {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
+                let mut hud = Hud::with_top_offset(windows, sink.clone(), top_offset);
+                hud.voice_mode = voice_mode;
+                hud.info.hotkey_ok = hud.windows.hotkey_registered();
+                hud.start_settings();
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                loop {
+                    let request = rx.recv_timeout(Duration::from_millis(8));
+                    if matches!(request, Err(mpsc::RecvTimeoutError::Disconnected)) {
+                        break;
+                    }
+                    // Resolve pending clicks against the scene the person saw,
+                    // before swapping review IDs or hiding the surfaces.
+                    if let Err(e) = hud.poll() {
+                        let _ = sink.0.send(Err(e.to_string()));
+                        break;
+                    }
+                    if let Ok((command, done)) = request {
+                        let _ = done.send(hud.request(command));
+                    }
+                }
+                let _ = hud.windows.set_editing(false);
+            })
+            .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
+        started.recv().map_err(|_| closed())??;
+        Ok(Self {
+            requests: Some(tx),
+            events,
+            worker: Some(worker),
+        })
+    }
+
+    fn request(&self, command: Command) -> BoxFuture<'_, ResultOf<()>> {
+        Box::pin(async move {
+            let (done, ack) = oneshot::channel();
+            self.requests
+                .as_ref()
+                .ok_or_else(closed)?
+                .send((command, done))
+                .map_err(|_| closed())?;
+            ack.await.map_err(|_| closed())?
+        })
+    }
+}
+
+impl Drop for NativeOverlay {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Overlay for NativeOverlay {
+    fn present(&self, scene: Scene) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Present(scene))
+    }
+    fn events(&self) -> BoxStream<'static, ResultOf<OverlayEvent>> {
+        self.events.stream()
+    }
+    fn hide_for_capture(&self) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Hide)
+    }
+    fn restore_after_capture(&self) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Restore)
+    }
+    fn voice(&self, view: VoiceView) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Voice(view))
+    }
+    fn input_mode(&self, typing: bool) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Mode(typing))
+    }
+    fn heard(&self, text: String) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Heard(text))
+    }
+    fn reply(&self, text: String) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Reply(text))
+    }
+    fn style(&self, change: StyleChange) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Style(change))
+    }
+    fn settings_info(&self, info: SettingsInfo) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Info(info))
+    }
+}
+
+/// How long heard words stay on the pill.
+const HEARD_FOR: Duration = Duration::from_secs(4);
+const LOG_LINES: usize = 50;
+
+#[derive(Clone, Copy)]
+struct MenuState {
+    bounds: Rect,
+    hover: Option<usize>,
+}
+
+struct Hud<S> {
+    windows: S,
+    events: Events,
+    renderer: Renderer,
+    scene: Option<Scene>,
+    workspace: Rect,
+    layout: Option<PillLayout>,
+    hidden: usize,
+    editing: bool,
+    command: String,
+    countdown: Option<String>,
+    answered: Option<u64>,
+    top_offset: u32,
+    /// Voice build: compact dark pill, taps toggle listening, no typing box.
+    voice_mode: bool,
+    voice: VoiceView,
+    /// The box's mode as the controller last said it (typing or talking), and whether the typing box is live now.
+    typing_mode: bool,
+    typing: bool,
+    /// What was typed and not sent. Survives switching to voice and closing the box.
+    draft: String,
+    heard: Option<(String, Instant)>,
+    log: Vec<String>,
+    info: SettingsInfo,
+    /// Where the person put the pill (a top corner, top-centre, or a free spot). Remembered across restarts.
+    user_pos: Option<menu::PillSpot>,
+    menu: Option<MenuState>,
+    settings: Option<Rect>,
+    pointer_was_down: bool,
+    /// Claude's reply, drawn as a text item on the drawing layer (not on the pill).
+    reply: Option<String>,
+    style: Style,
+    /// Where each drawing sits right now (desktop pixels), and which one the pointer is over.
+    items: Vec<drawing::Item>,
+    hover: Option<usize>,
+    x_shown: Option<Rect>,
+    /// Jarvis's own pointer ring, trail and click pulse (own layer, not scene shapes).
+    fx: super::pointerfx::Fxs,
+    /// What the drawing layer was last painted from, so an unchanged scene is not repainted.
+    drawn: Option<(Vec<OverlayShape>, Rect, Rect, Option<String>, Style)>,
+    /// The saved choices shown in the settings window (read when it opens, written at each click or key).
+    cfg: Settings,
+    /// A plain sentence shown in the settings window (a refused shortcut, a bad value in the file).
+    note: Option<String>,
+    /// The instructions box has the keyboard.
+    settings_typing: bool,
+    /// Idle pill wording that names the chosen shortcut.
+    hint: String,
+}
+
+impl<S: Surfaces> Hud<S> {
+    #[cfg(test)]
+    fn new(windows: S, events: Events) -> Self {
+        Self::with_top_offset(windows, events, DEFAULT_TOP_OFFSET)
+    }
+
+    fn with_top_offset(windows: S, events: Events, top_offset: u32) -> Self {
+        Self {
+            windows,
+            events,
+            renderer: Renderer::new(),
+            scene: None,
+            workspace: Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            layout: None,
+            hidden: 0,
+            editing: false,
+            command: String::new(),
+            countdown: None,
+            answered: None,
+            top_offset,
+            voice_mode: false,
+            voice: VoiceView::default(),
+            typing_mode: false,
+            typing: false,
+            draft: String::new(),
+            heard: None,
+            log: Vec::new(),
+            info: SettingsInfo::default(),
+            user_pos: load_spot(),
+            menu: None,
+            settings: None,
+            pointer_was_down: false,
+            reply: None,
+            style: Style::default(),
+            items: Vec::new(),
+            hover: None,
+            x_shown: None,
+            fx: super::pointerfx::Fxs::new(),
+            drawn: None,
+            cfg: Settings::default(),
+            note: None,
+            settings_typing: false,
+            hint: menu::HINT_IDLE.to_string(),
+        }
+    }
+
+    fn request(&mut self, command: Command) -> ResultOf<()> {
+        match command {
+            Command::Present(scene) => self.present(scene),
+            Command::Voice(view) => {
+                self.voice = view;
+                self.apply_box();
+                self.refresh()
+            }
+            Command::Mode(typing) => {
+                self.typing_mode = typing;
+                self.apply_box();
+                self.refresh()
+            }
+            Command::Heard(text) => {
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    self.log.push(text.clone());
+                    if self.log.len() > LOG_LINES {
+                        self.log.remove(0);
+                    }
+                    self.heard = Some((text, Instant::now()));
+                }
+                self.refresh()
+            }
+            Command::Reply(text) => {
+                let text = text.trim().to_string();
+                self.reply = (!text.is_empty()).then_some(text);
+                self.hover = None;
+                crate::testhook::log_always(
+                    "reply",
+                    format!("text={:?} color={:?} size={}", self.reply.as_deref().unwrap_or(""), self.style.color, self.style.size),
+                );
+                self.refresh()
+            }
+            Command::Style(change) => {
+                self.style.apply(&change);
+                crate::testhook::log_always("style", format!("color={:?} size={}", self.style.color, self.style.size));
+                self.refresh()
+            }
+            Command::Info(info) => {
+                // The hotkey result belongs to the overlay thread; only the model line comes from outside.
+                self.info.model = info.model;
+                self.refresh()
+            }
+            Command::Hide => {
+                // Native exclusion keeps the HUD interactive during capture.
+                if self.windows.capture_excluded()? {
+                    return Ok(());
+                }
+                if self.hidden == 0 && self.scene.is_some() {
+                    self.close_menu()?;
+                    self.close_settings()?;
+                    if self.editing || self.typing {
+                        self.windows.set_editing(false)?;
+                    }
+                    self.windows.set_visible(false)?;
+                    self.x_shown = None;
+                }
+                self.hidden += 1;
+                Ok(())
+            }
+            Command::Restore => {
+                if self.hidden == 1 && self.scene.is_some() {
+                    self.windows.set_visible(true)?;
+                    if self.editing || self.typing {
+                        self.windows.set_editing(true)?;
+                    }
+                }
+                self.hidden = self.hidden.saturating_sub(1);
+                Ok(())
+            }
+        }
+    }
+
+    fn present(&mut self, scene: Scene) -> ResultOf<()> {
+        let workspace = self.windows.workspace()?;
+        let dock = self.windows.pill_dock()?;
+        let top_offset = self
+            .top_offset
+            .saturating_add(self.windows.pill_top_inset()?);
+        let editing = scene.pill == PillState::Editing;
+        if !editing {
+            self.command.clear();
+        }
+        let layout = if self.voice_mode {
+            self.sync_view(&scene.pill);
+            let layout = self.voice_layout(&scene, dock, top_offset, workspace);
+            let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
+            self.windows.draw(None, &pill, workspace, layout.bounds)?;
+            self.paint_drawings(&scene, workspace, dock)?;
+            layout
+        } else if workspace == self.workspace
+            && self
+                .scene
+                .as_ref()
+                .is_some_and(|old| old.bounds == scene.bounds && old.shapes == scene.shapes)
+        {
+            let layout = PillLayout::with_top_offset(&scene, dock, top_offset);
+            let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
+            self.windows.draw(None, &pill, workspace, layout.bounds)?;
+            layout
+        } else {
+            let frame = self
+                .renderer
+                .render(&scene, workspace, dock, &self.command, top_offset)?;
+            self.windows.draw(
+                Some(&frame.canvas),
+                &frame.pill,
+                workspace,
+                frame.layout.bounds,
+            )?;
+            frame.layout
+        };
+        if self.hidden == 0 {
+            if self.scene.is_none() {
+                self.windows.set_visible(true)?;
+            }
+            if editing != self.editing {
+                // Only the controller's Editing scene acknowledges that automation
+                // has paused. BeginEdit itself never takes keyboard focus.
+                self.windows.set_editing(editing)?;
+            }
+        }
+        if !matches!(scene.pill, PillState::Reviewing(_)) {
+            self.answered = None;
+        }
+        self.countdown = scene.pill.countdown(Instant::now());
+        self.editing = editing;
+        self.workspace = workspace;
+        if crate::testhook::enabled() {
+            let b = layout.bounds;
+            let global = |r: Option<Rect>| {
+                r.map_or_else(
+                    || "-".to_string(),
+                    |r| format!("{},{},{},{}", b.x + r.x, b.y + r.y, r.width, r.height),
+                )
+            };
+            crate::testhook::log(
+                "pill",
+                format!(
+                    "state={} bounds={},{},{},{} stop={} confirm={} cancel={} countdown={}",
+                    scene.pill.status(),
+                    b.x, b.y, b.width, b.height,
+                    global(layout.stop), global(layout.confirm), global(layout.cancel),
+                    self.countdown.as_deref().unwrap_or("-"),
+                ),
+            );
+        }
+        self.layout = Some(layout);
+        self.scene = Some(scene);
+        Ok(())
+    }
+
+    /// Repaint the drawing layer when what it shows has changed.
+    fn paint_drawings(&mut self, scene: &Scene, workspace: Rect, dock: Rect) -> ResultOf<()> {
+        let key = (scene.shapes.clone(), scene.bounds, workspace, self.reply.clone(), self.style);
+        if self.drawn.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        self.items = drawing::layout(&scene.shapes, scene.bounds, workspace, dock, self.reply.as_deref(), self.style);
+        if self.items.is_empty() {
+            self.windows.draw_drawings(None, workspace)?;
+        } else {
+            let image = self.renderer.drawings(scene, &self.items, workspace, self.style)?;
+            self.windows.draw_drawings(Some(&image), workspace)?;
+        }
+        if crate::testhook::enabled() {
+            let list = self
+                .items
+                .iter()
+                .map(|i| format!("{}@{},{},{},{}", match i.kind {
+                    drawing::ItemKind::Shape(n) => match scene.shapes[n] {
+                        OverlayShape::Circle { .. } => "circle",
+                        OverlayShape::Box { .. } => "rect",
+                        OverlayShape::Arrow { .. } => "arrow",
+                        OverlayShape::Label { .. } => "label",
+                        OverlayShape::Point { .. } => "point",
+                        OverlayShape::Text { .. } => "text",
+                    },
+                    drawing::ItemKind::Reply => "reply",
+                }, i.bbox.x, i.bbox.y, i.bbox.width, i.bbox.height))
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::testhook::log_always("drawings", format!("count={} items={}", self.items.len(), list));
+        }
+        if self.hover.is_some_and(|h| h >= self.items.len()) {
+            self.hover = None;
+        }
+        self.drawn = Some(key);
+        Ok(())
+    }
+
+    /// Hover over a drawing shows its X; moving away hides it.
+    fn poll_drawings(&mut self) -> ResultOf<()> {
+        if self.items.is_empty() || self.hidden != 0 {
+            if self.x_shown.take().is_some() {
+                self.hover = None;
+                self.windows.hide_x()?;
+            }
+            return Ok(());
+        }
+        let Some(pointer) = self.windows.pointer() else {
+            return Ok(());
+        };
+        let hover = drawing::hover_at(&self.items, self.hover, self.workspace, pointer.x, pointer.y);
+        self.hover = hover;
+        match hover {
+            Some(i) => {
+                let at = drawing::x_rect(self.items[i].bbox, self.workspace);
+                if self.x_shown != Some(at) {
+                    let chip = self.renderer.x_chip()?;
+                    self.windows.show_x(&chip, at)?;
+                    self.x_shown = Some(at);
+                    crate::testhook::log_always("drawing_x", format!("i={} bounds={},{},{},{}", i, at.x, at.y, at.width, at.height));
+                }
+            }
+            None => {
+                if self.x_shown.take().is_some() {
+                    self.windows.hide_x()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The person clicked the X: remove just that drawing.
+    fn dismiss_hovered(&mut self) -> ResultOf<()> {
+        let Some(i) = self.hover.take() else {
+            return Ok(());
+        };
+        self.x_shown = None;
+        self.windows.hide_x()?;
+        let Some(item) = self.items.get(i) else {
+            return Ok(());
+        };
+        match item.kind {
+            drawing::ItemKind::Reply => {
+                self.reply = None;
+                crate::testhook::log_always("drawing_removed", "reply");
+            }
+            drawing::ItemKind::Shape(n) => {
+                if let Some(scene) = &mut self.scene
+                    && n < scene.shapes.len()
+                {
+                    scene.shapes.remove(n);
+                }
+                crate::testhook::log_always("drawing_removed", format!("shape={n}"));
+                self.events.send(OverlayEvent::DismissShape(n));
+            }
+        }
+        self.refresh()
+    }
+
+    /// Redraw everything voice-related after a state change.
+    fn refresh(&mut self) -> ResultOf<()> {
+        if let Some(scene) = self.scene.clone() {
+            self.present(scene)?;
+        }
+        self.redraw_settings()
+    }
+
+    fn fresh_heard(&self) -> Option<&str> {
+        self.heard
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < HEARD_FOR)
+            .map(|(text, _)| text.as_str())
+    }
+
+    /// Opens or closes what the box needs from Windows: Ctrl+D while it is open, keyboard focus while typing.
+    fn apply_box(&mut self) {
+        if !self.voice_mode {
+            return;
+        }
+        let open = self.voice.listening;
+        let typing = open && self.typing_mode;
+        if let Err(error) = self.windows.set_box_hotkey(open) {
+            tracing::warn!(target: "jarvis::overlay", "Ctrl+D: {error}");
+        }
+        if typing != self.typing {
+            self.typing = typing;
+            if self.hidden == 0
+                && let Err(error) = self.windows.set_editing(typing)
+            {
+                tracing::warn!(target: "jarvis::overlay", "typing box focus: {error}");
+            }
+            crate::testhook::log_always("box", if typing { "typing" } else if open { "voice" } else { "closed" });
+        }
+    }
+
+    /// Leaves typing for good reason (sent, Escape, focus lost): hands focus back and keeps the draft.
+    fn end_typing(&mut self) {
+        if self.typing {
+            self.typing = false;
+            if self.hidden == 0
+                && let Err(error) = self.windows.set_editing(false)
+            {
+                tracing::warn!(target: "jarvis::overlay", "typing box focus: {error}");
+            }
+        }
+    }
+
+    fn note_draft(&self) {
+        crate::testhook::log("draft", &self.draft);
+    }
+
+    fn sync_view(&mut self, state: &PillState) -> bool {
+        let mut view = menu::pill_view_with_hint(state, &self.voice, self.fresh_heard(), &self.hint);
+        boxmode::adjust(&mut view, self.voice.listening, self.typing_mode, &self.draft, self.voice.hearing);
+        let changed = view != self.renderer.view;
+        if changed {
+            crate::testhook::log("view", format!("status={:?} field={:?}", view.status, view.field));
+        }
+        self.renderer.view = view;
+        changed
+    }
+
+    fn voice_layout(&self, scene: &Scene, dock: Rect, top_offset: u32, workspace: Rect) -> PillLayout {
+        let mut layout = if scene.pill.is_compact() {
+            PillLayout::compact(scene, dock, top_offset)
+        } else {
+            PillLayout::with_top_offset(scene, dock, top_offset)
+        };
+        if let Some(spot) = self.user_pos {
+            layout.bounds = menu::place(spot, layout.bounds, workspace, top_offset);
+        }
+        layout
+    }
+
+    fn open_menu(&mut self, x: i32, y: i32) -> ResultOf<()> {
+        let Some(layout) = &self.layout else {
+            return Ok(());
+        };
+        let work = self.windows.work_area_at(x, y)?;
+        let bounds = menu::place_menu(layout.bounds, (x, y), menu::menu_size(), work);
+        let image = self.renderer.menu(None, self.voice.listening)?;
+        self.windows.show_menu(&image, bounds)?;
+        crate::testhook::log_always("menu", format!("{},{},{},{}", bounds.x, bounds.y, bounds.width, bounds.height));
+        self.pointer_was_down = self.windows.pointer().is_some_and(|p| p.left_down);
+        self.menu = Some(MenuState { bounds, hover: None });
+        Ok(())
+    }
+
+    fn close_menu(&mut self) -> ResultOf<()> {
+        if self.menu.take().is_some() {
+            self.windows.hide_menu()?;
+        }
+        Ok(())
+    }
+
+    /// At start up: read the file, tell the person plainly about anything that fell back, name the shortcut.
+    fn start_settings(&mut self) {
+        let (cfg, mut notes) = settings::load_checked();
+        notes.extend(self.windows.hotkey_note());
+        self.hint = menu::hint_for(self.windows.active_shortcut(cfg.shortcut()));
+        for note in &notes {
+            crate::testhook::log_always("settings_note", note);
+        }
+        self.cfg = cfg;
+        self.note = (!notes.is_empty()).then(|| notes.join(" "));
+    }
+
+    fn open_settings(&mut self) -> ResultOf<()> {
+        let bounds = menu::settings_bounds(self.windows.pill_dock()?);
+        crate::testhook::log_always("settings", format!("{},{},{},{}", bounds.x, bounds.y, bounds.width, bounds.height));
+        // What the file says now (the person may have edited it by hand).
+        let (cfg, notes) = settings::load_checked();
+        self.cfg = cfg;
+        if !notes.is_empty() {
+            self.note = Some(notes.join(" "));
+        }
+        self.settings_typing = false;
+        self.settings = Some(bounds);
+        if crate::testhook::enabled() {
+            let at = |r: Rect| format!("{},{},{},{}", bounds.x + r.x, bounds.y + r.y, r.width, r.height);
+            for (hit, r) in menu::settings_controls() {
+                let name = match hit {
+                    SettingsHit::Shortcut(s) => format!("shortcut:{}", s.key()),
+                    SettingsHit::Speed(s) => format!("speed:{}", s.key()),
+                    SettingsHit::Model(m) => format!("model:{}", m.key()),
+                    SettingsHit::Instructions => "instructions".to_string(),
+                    SettingsHit::Close => "close".to_string(),
+                    SettingsHit::ToggleListen => "toggle".to_string(),
+                };
+                crate::testhook::log_always("settings_ctl", format!("{name}={}", at(r)));
+            }
+        }
+        self.redraw_settings()
+    }
+
+    fn redraw_settings(&mut self) -> ResultOf<()> {
+        let Some(bounds) = self.settings else {
+            return Ok(());
+        };
+        let view = menu::SettingsView { settings: self.cfg.clone(), note: self.note.clone(), typing: self.settings_typing };
+        let image = self.renderer.settings(&self.info, self.voice.listening, &self.log, &view)?;
+        self.windows.show_settings(&image, bounds)
+    }
+
+    /// Save now. A change made in the window applies to the next task (the brain and the pace read the file).
+    fn save_settings(&mut self, what: &str, value: &str) {
+        match settings::save(&self.cfg) {
+            Ok(()) => crate::testhook::log_always("settings_saved", format!("{what}={value}")),
+            Err(message) => self.note = Some(message),
+        }
+    }
+
+    fn settings_click(&mut self, hit: SettingsHit) -> ResultOf<()> {
+        if hit != SettingsHit::Instructions && self.settings_typing {
+            self.settings_typing = false;
+            self.windows.focus_settings(false)?;
+        }
+        match hit {
+            SettingsHit::Close => return self.close_settings(),
+            SettingsHit::ToggleListen => self.emit(OverlayEvent::ToggleListen)?,
+            SettingsHit::Shortcut(shortcut) => match self.windows.set_shortcut(shortcut) {
+                Ok(()) => {
+                    self.cfg.shortcut = Some(shortcut.key().into());
+                    self.hint = menu::hint_for(shortcut);
+                    self.info.hotkey_ok = self.windows.hotkey_registered();
+                    self.note = Some(format!("Jarvis now opens with {}.", shortcut.label()));
+                    self.save_settings("shortcut", shortcut.key());
+                    self.refresh()?;
+                }
+                Err(message) => self.note = Some(message),
+            },
+            SettingsHit::Speed(speed) => {
+                self.cfg.action_speed = Some(speed.key().into());
+                self.note = None;
+                self.save_settings("action_speed", speed.key());
+            }
+            SettingsHit::Model(model) => {
+                self.cfg.model = Some(model.key().into());
+                self.note = None;
+                self.save_settings("model", model.key());
+            }
+            SettingsHit::Instructions => {
+                self.settings_typing = true;
+                self.windows.focus_settings(true)?;
+            }
+        }
+        self.redraw_settings()
+    }
+
+    /// A key typed while the instructions box has the keyboard. Returns true if it was used.
+    fn settings_key(&mut self, input: &UiInput) -> ResultOf<bool> {
+        if !self.settings_typing || self.settings.is_none() {
+            return Ok(false);
+        }
+        let mut text = self.cfg.instructions.clone().unwrap_or_default();
+        match input {
+            UiInput::Text(s) => text.extend(s.chars().filter(|c| !c.is_control())),
+            UiInput::Enter => text.push('\n'),
+            UiInput::Backspace => {
+                text.pop();
+            }
+            UiInput::Escape => {
+                self.settings_typing = false;
+                self.windows.focus_settings(false)?;
+                self.redraw_settings()?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+        text = text.chars().take(2000).collect();
+        self.cfg.instructions = (!text.is_empty()).then_some(text);
+        let shown = self.cfg.instructions.clone().unwrap_or_default();
+        self.save_settings("instructions", &shown);
+        self.redraw_settings()?;
+        Ok(true)
+    }
+
+    fn close_settings(&mut self) -> ResultOf<()> {
+        if self.settings_typing {
+            self.settings_typing = false;
+            self.windows.focus_settings(false)?;
+        }
+        if self.settings.take().is_some() {
+            self.windows.hide_settings()?;
+        }
+        Ok(())
+    }
+
+    /// Menu hover, and closing the menu when the person clicks anywhere else.
+    fn poll_menu(&mut self) -> ResultOf<()> {
+        let Some(menu) = self.menu else {
+            return Ok(());
+        };
+        let Some(pointer) = self.windows.pointer() else {
+            return Ok(());
+        };
+        let hover = menu::item_at(menu.bounds, pointer.x, pointer.y);
+        if hover != menu.hover {
+            let image = self.renderer.menu(hover, self.voice.listening)?;
+            self.windows.show_menu(&image, menu.bounds)?;
+            self.menu = Some(MenuState { hover, ..menu });
+        }
+        let pressed = pointer.left_down && !self.pointer_was_down;
+        self.pointer_was_down = pointer.left_down;
+        if pressed && !menu::contains(menu.bounds, pointer.x, pointer.y) {
+            self.close_menu()?;
+        }
+        Ok(())
+    }
+
+    fn finish_edit(&mut self) -> ResultOf<String> {
+        if self.editing {
+            if self.hidden == 0 {
+                self.windows.set_editing(false)?;
+            }
+            self.editing = false;
+        }
+        Ok(std::mem::take(&mut self.command))
+    }
+
+    fn emit(&mut self, event: OverlayEvent) -> ResultOf<()> {
+        match event {
+            OverlayEvent::ConfirmClicked(id) | OverlayEvent::CancelClicked(id) => {
+                if self.answered == Some(id) {
+                    return Ok(());
+                }
+                self.answered = Some(id);
+            }
+            OverlayEvent::StopClicked => {
+                // A disappearing focus target must never swallow Stop.
+                let result = self.finish_edit();
+                self.events.send(event);
+                return result.map(drop);
+            }
+            OverlayEvent::BeginEdit if self.editing => return Ok(()),
+            _ => {}
+        }
+        self.events.send(event);
+        Ok(())
+    }
+
+    /// Paint Jarvis's companion pointer from what the input layer reported since the last poll.
+    fn poll_fx(&mut self) -> ResultOf<()> {
+        let now = Instant::now();
+        for fx in super::pointerfx::drain() {
+            self.fx.feed(now, fx);
+        }
+        if self.hidden > 0 || !self.fx.active(now) {
+            if self.fx.shown {
+                self.windows.draw_pointer(None)?;
+                self.fx.hidden();
+            }
+            return Ok(());
+        }
+        if !self.fx.due(now) {
+            return Ok(());
+        }
+        let workspace = self.windows.workspace()?;
+        match self.fx.render(now, workspace) {
+            Some((image, bounds)) => {
+                self.windows.draw_pointer(Some((&image, bounds)))?;
+                self.fx.painted(now);
+                crate::testhook::log("fx", format!("ring bounds={},{},{},{}", bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+            None => {
+                self.windows.draw_pointer(None)?;
+                self.fx.hidden();
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> ResultOf<()> {
+        let inputs = self.windows.poll()?;
+        self.poll_menu()?;
+        self.poll_drawings()?;
+        self.poll_fx()?;
+        let Some(scene) = &self.scene else {
+            return Ok(());
+        };
+        let state = scene.pill.clone();
+        let now = Instant::now();
+        let countdown = state.countdown(now);
+        let mut repaint = self.countdown != countdown;
+        if self.voice_mode && self.sync_view(&state) {
+            repaint = true; // heard words expired, or the wording changed
+        }
+        // An auto step (send, delete, purchase) is NOT cancelled at its deadline: the owner goes ahead then.
+        if let PillState::Reviewing(prompt) = &state
+            && now >= prompt.deadline
+            && !prompt.auto
+        {
+            self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
+        }
+        for input in inputs {
+            match input {
+                UiInput::Redraw => {
+                    let scene = self.scene.clone().unwrap();
+                    self.present(scene)?;
+                }
+                UiInput::Click(x, y) => {
+                    if let Some(event) = self
+                        .layout
+                        .as_ref()
+                        .and_then(|layout| layout.hit_test(&state, x, y, Instant::now()))
+                        && (self.hidden == 0 || event == OverlayEvent::StopClicked)
+                    {
+                        // A tap on the voice pill starts or stops listening; there is no typing box.
+                        let event = if self.voice_mode && event == OverlayEvent::BeginEdit {
+                            OverlayEvent::ToggleListen
+                        } else {
+                            event
+                        };
+                        self.emit(event)?;
+                    }
+                }
+                UiInput::Hotkey => self.emit(OverlayEvent::ToggleListen)?,
+                UiInput::SwitchMode if self.voice.listening => {
+                    crate::testhook::log_always("switch_mode", "ctrl+d");
+                    self.emit(OverlayEvent::SwitchMode)?
+                }
+                UiInput::SwitchMode => {}
+                UiInput::Dragged(x, y) => {
+                    let size = self.layout.as_ref().map(|l| l.bounds).unwrap_or(Rect { x, y, width: 1, height: 1 });
+                    let spot = menu::snap(Rect { x, y, ..size }, self.workspace);
+                    self.user_pos = Some(spot);
+                    save_spot(spot);
+                    let scene = self.scene.clone().unwrap();
+                    self.present(scene)?;
+                }
+                UiInput::RightClick(x, y) if self.hidden == 0 => {
+                    if self.menu.is_some() {
+                        self.close_menu()?;
+                    } else {
+                        self.open_menu(x, y)?;
+                    }
+                }
+                UiInput::MenuClick(x, y) => {
+                    if let Some(menu) = self.menu {
+                        let item = menu::item_at(menu.bounds, menu.bounds.x + x, menu.bounds.y + y);
+                        self.close_menu()?;
+                        match item.map(|i| menu::ITEMS[i].0) {
+                            Some(MenuItem::ToggleListen) => self.emit(OverlayEvent::ToggleListen)?,
+                            Some(MenuItem::Settings) => self.open_settings()?,
+                            Some(MenuItem::Quit) => self.emit(OverlayEvent::Quit)?,
+                            None => {}
+                        }
+                    }
+                }
+                UiInput::DrawingX => self.dismiss_hovered()?,
+                UiInput::SettingsClick(x, y) => {
+                    if let Some(hit) = menu::settings_hit(x, y) {
+                        self.settings_click(hit)?;
+                    } else if self.settings_typing {
+                        self.settings_typing = false;
+                        self.windows.focus_settings(false)?;
+                        self.redraw_settings()?;
+                    }
+                }
+                _ if self.hidden != 0 => {}
+                ref key if self.settings_typing && self.settings_key(key)? => {}
+                UiInput::Text(s) if self.typing => {
+                    boxmode::push_text(&mut self.draft, &s);
+                    self.note_draft();
+                    self.sync_view(&state);
+                    repaint = true;
+                }
+                UiInput::Backspace if self.typing => {
+                    self.draft.pop();
+                    self.note_draft();
+                    self.sync_view(&state);
+                    repaint = true;
+                }
+                UiInput::Enter if self.typing && !self.draft.trim().is_empty() => {
+                    let text = std::mem::take(&mut self.draft);
+                    self.end_typing();
+                    crate::testhook::log_always("typed", &text);
+                    self.emit(OverlayEvent::SubmitCommand(text))?;
+                    self.sync_view(&state);
+                    repaint = true;
+                }
+                UiInput::Escape | UiInput::FocusLost if self.typing => {
+                    self.end_typing();
+                    self.emit(OverlayEvent::CloseBox)?;
+                    self.sync_view(&state);
+                    repaint = true;
+                }
+                UiInput::Text(s) if self.editing => {
+                    self.command.extend(s.chars().filter(|c| !c.is_control()));
+                    repaint = true;
+                }
+                UiInput::Backspace if self.editing => {
+                    self.command.pop();
+                    repaint = true;
+                }
+                UiInput::Enter if self.editing && !self.command.trim().is_empty() => {
+                    let command = self.finish_edit()?;
+                    self.emit(OverlayEvent::SubmitCommand(command))?;
+                    repaint = true;
+                }
+                UiInput::Escape | UiInput::FocusLost if self.editing => {
+                    self.finish_edit()?;
+                    self.emit(OverlayEvent::CancelEdit)?;
+                    repaint = true;
+                }
+                UiInput::Escape => {
+                    if let PillState::Reviewing(p) = &state {
+                        self.emit(OverlayEvent::CancelClicked(p.review_id))?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if repaint && let Some(layout) = &self.layout {
+            let pill = self.renderer.pill(&state, layout, &self.command)?;
+            self.windows
+                .draw(None, &pill, self.workspace, layout.bounds)?;
+            self.countdown = countdown;
+        }
+        Ok(())
+    }
+}
+
+/// Where the pill position is remembered: %USERPROFILE%\.config\jarvis\pill.txt. Under the CI test hook it is
+/// only kept when JARVIS_TEST_PILL_STORE names a file, so one test's drag never moves another test's pill.
+fn spot_file() -> Option<std::path::PathBuf> {
+    if crate::testhook::enabled() {
+        return std::env::var_os("JARVIS_TEST_PILL_STORE").map(Into::into);
+    }
+    let home = std::env::var_os("USERPROFILE")?;
+    Some(std::path::PathBuf::from(home).join(".config").join("jarvis").join("pill.txt"))
+}
+
+fn load_spot() -> Option<menu::PillSpot> {
+    let text = std::fs::read_to_string(spot_file()?).ok()?;
+    menu::parse_spot(&text)
+}
+
+fn save_spot(spot: menu::PillSpot) {
+    if let Some(path) = spot_file() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, menu::spot_text(spot));
+        crate::testhook::log_always("pill_spot", menu::spot_text(spot));
+    }
+}

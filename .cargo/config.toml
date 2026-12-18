@@ -1,0 +1,15 @@
+# whisper.cpp (ggml) must not be built for the CPU of the build machine: GitHub's runners differ between runs
+# (and a cached build from another runner crashed with 0xC000001D, illegal instruction). Ship a portable x86-64
+# build with AVX2 + FMA + F16C (any PC since 2013), no AVX-512.
+[env]
+GGML_NATIVE = "OFF"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
+GGML_AVX512 = "OFF"
+# FIX-CLASS whisper-built-unoptimised-on-msvc (7n0os 17 Dec 2026; caught by the LATENCY 5 s budget in jarvis-stage3.yml build job). With the Visual Studio generator the cmake crate (0.1.58) writes CMAKE_<LANG>_FLAGS_RELEASE itself and strips
+# every /O flag, so whisper.cpp was compiled UNOPTIMISED on Windows (~40 s to transcribe a 2 s command on CI).
+# Setting them here wins (whisper-rs-sys passes CMAKE_* through and the crate then leaves them alone).
+CMAKE_C_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"

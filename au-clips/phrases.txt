@@ -1,0 +1,12 @@
+jarvis_scroll_recipe|Jarvis, scroll down to the recipe on both tabs.
+jarvis_understand|Jarvis, do you understand the task?
+jarvis_two_recipes|Jarvis, find me a chocolate cake recipe and a cookie recipe, one in each tab.
+jarvis_resume|Jarvis, resume.
+jarvis_pause|Jarvis, pause.
+jarvis_follow_on|Jarvis, follow me on.
+jarvis_follow_off|Jarvis, follow me off.
+jarvis_change_mind|Jarvis, open YouTube. Actually no, open Gmail instead.
+jarvis_add_after|Jarvis, after that, also close the other tab.
+jarvis_open_claude|Jarvis, open Claude.
+jarvis_close_two|Jarvis, close two tabs.
+jarvis_new_tab|Jarvis, new tab.

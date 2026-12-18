@@ -1,0 +1,312 @@
+//! Spoken-phrase matching. Pure functions, ported from the Python build (app/voice.py).
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// Whisper's well-known "heard nothing" outputs on silence and noise.
+const JUNK: &[&str] = &["", "you", "thank you", "thanks for watching", "bye", "uh", "um", "hmm", "so", "okay"];
+
+static DISMISS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\bdismiss(ed)?\W+(j[ae]r\W*v[aeiu]s|jarvis|jervis|travis|charvis)\b",
+        r"\b(you\W*re|you are|your)\W+dismissed\b",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).unwrap())
+    .collect()
+});
+
+static STOP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(stop|cancel|stop stop|stop it|stop now|abort|halt)\W*$").unwrap());
+
+/// Lowercase letters, apostrophes and single spaces only.
+pub fn norm(text: &str) -> String {
+    let lowered = text.to_lowercase().replace('\u{2019}', "'");
+    let kept: String = lowered
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c == '\'' { c } else { ' ' })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// "dismiss Jarvis", "you are dismissed" and the way Whisper tends to mishear them.
+pub fn is_dismiss(text: &str) -> bool {
+    let t = norm(text);
+    DISMISS.iter().any(|p| p.is_match(&t))
+}
+
+/// A bare "stop": halts the running task, listening continues.
+pub fn is_stop(text: &str) -> bool {
+    STOP.is_match(&norm(text))
+}
+
+pub fn is_junk(text: &str) -> bool {
+    JUNK.contains(&norm(text).replace('\'', "").as_str())
+}
+
+/// Strip whisper.cpp annotations such as "[BLANK_AUDIO]", "(music)" and "*sighs*", then tidy spaces.
+pub fn clean_transcript(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_close: Option<char> = None;
+    for c in raw.chars() {
+        match (depth_close, c) {
+            (None, '[') => depth_close = Some(']'),
+            (None, '(') => depth_close = Some(')'),
+            (None, '*') => depth_close = Some('*'),
+            (Some(close), c) if c == close => depth_close = None,
+            (Some(_), _) => {}
+            (None, c) => out.push(c),
+        }
+    }
+    // An unterminated bracket swallowed the rest of the line: treat that as no speech.
+    collapse_repeats(&out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Jarvis 1.3.0: the small fast model sometimes writes a short sentence twice ("Close three tabs. Close three
+/// tabs.", real-voice CI suite B). A sentence repeated straight after itself is said once.
+pub fn collapse_repeats(text: &str) -> String {
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let mut out: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let bytes: Vec<(usize, char)> = text.char_indices().collect();
+    for (i, (at, c)) in bytes.iter().enumerate() {
+        let end = matches!(c, '.' | '?' | '!') && bytes.get(i + 1).is_none_or(|(_, n)| n.is_whitespace());
+        if end {
+            out.push(text[start..at + c.len_utf8()].trim());
+            start = at + c.len_utf8();
+        }
+    }
+    if start < text.len() && !text[start..].trim().is_empty() {
+        out.push(text[start..].trim());
+    }
+    let unfinished = start < text.len() && !text[start..].trim().is_empty();
+    let count = out.len();
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, sentence) in out.into_iter().enumerate() {
+        if kept.last().is_some_and(|last| !key(last).is_empty() && key(last) == key(sentence)) {
+            continue;
+        }
+        // Jarvis 1.4.0 (CI suite B: "Open Claude Duet. Open Claude"): the fast model starting the same sentence
+        // again at the end, unfinished, is the same echo cut short.
+        if unfinished
+            && i + 1 == count
+            && kept.last().is_some_and(|last| !key(sentence).is_empty() && key(last).starts_with(&key(sentence)))
+        {
+            continue;
+        }
+        kept.push(sentence);
+    }
+    kept.join(" ")
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::collapse_repeats;
+    #[test]
+    fn a_sentence_said_twice_in_a_row_is_kept_once() {
+        assert_eq!(collapse_repeats("Close three tabs. Close three tabs."), "Close three tabs.");
+        assert_eq!(collapse_repeats("Dismiss Jarvis. Dismiss Jarvis."), "Dismiss Jarvis.");
+        // planted: different sentences, and a word repeated inside one, stay as said
+        assert_eq!(collapse_repeats("Open it. Close it."), "Open it. Close it.");
+        assert_eq!(collapse_repeats("Go go go to Mr. Beast on Instagram."), "Go go go to Mr. Beast on Instagram.");
+        assert_eq!(collapse_repeats("What time is it"), "What time is it");
+        // 1.4.0: the echo cut short at the end goes too; a different unfinished sentence stays
+        assert_eq!(collapse_repeats("Open Claude Duet. Open Claude"), "Open Claude Duet.");
+        assert_eq!(collapse_repeats("Open Claude Duet. Then message"), "Open Claude Duet. Then message");
+    }
+}
+
+/// What an utterance means to the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Utterance {
+    Nothing,
+    /// "dismiss Jarvis" or "you are dismissed": stop listening.
+    Dismiss,
+    Stop,
+    Command(String),
+}
+
+pub fn classify(text: &str) -> Utterance {
+    let cleaned = clean_transcript(text);
+    if is_junk(&cleaned) {
+        Utterance::Nothing
+    } else if is_dismiss(&cleaned) {
+        Utterance::Dismiss
+    } else if is_stop(&cleaned) {
+        Utterance::Stop
+    } else {
+        Utterance::Command(cleaned)
+    }
+}
+
+
+/// Item 4: first words that make a sentence an instruction or a question to an assistant. Anything else
+/// ("she said they would come", "yeah so I told him") is people talking to each other.
+const STARTERS: &[&str] = &[
+    "open", "close", "launch", "start", "run", "go", "switch", "show", "tell", "find", "search", "look", "click",
+    "type", "write", "send", "reply", "read", "play", "pause", "stop", "scroll", "copy", "paste", "undo", "redo",
+    "save", "delete", "remove", "create", "make", "add", "put", "set", "turn", "move", "drag", "select", "take",
+    "check", "get", "give", "bring", "pull", "pick", "use", "try", "fill", "submit", "book", "buy", "order",
+    "email", "message", "call", "text", "post", "share", "download", "upload", "install", "update", "change",
+    "rename", "edit", "print", "zoom", "refresh", "reload", "minimise", "minimize", "maximise", "maximize", "mute",
+    "unmute", "resume", "continue", "cancel", "next", "previous", "back", "again", "repeat", "also", "not", "no",
+    "instead", "actually", "wait", "but", "what", "what's", "whats", "when", "where", "who", "who's", "why", "how",
+    "which", "can", "could", "would", "will", "is", "are", "do", "does", "did", "should", "please", "remind",
+    "help", "let", "let's", "lets", "list", "sort", "filter", "summarise", "summarize", "translate", "explain",
+    "compare", "calculate", "keep", "hold", "double", "right", "left", "press", "hit", "enter", "navigate", "visit",
+    "log", "sign", "schedule", "cancel", "ask", "answer", "draft", "dismiss", "jarvis",
+];
+
+/// Words people use to start a sentence that carry no meaning of their own.
+const LEAD_FILLER: &[&str] = &["hey", "ok", "okay", "so", "well", "um", "uh", "and", "then", "now", "just", "oh", "alright"];
+
+const NAME_VARIANTS: &[&str] = &["jarvis", "jervis", "travis", "charvis", "jarvas", "jarvus"];
+
+/// Is this speech meant for the assistant? A local, free check run before Claude. It is deliberately
+/// generous: it only says no to plain talk between people (a statement about someone else, a one or two
+/// word reaction). The caller never applies it to the first seconds after the box opens, to a Stop,
+/// to an instant command, or to anything that says the name.
+pub fn addressed(text: &str) -> bool {
+    let words: Vec<String> = norm(text).split(' ').filter(|w| !w.is_empty()).map(str::to_owned).collect();
+    if words.is_empty() {
+        return false;
+    }
+    if words.iter().any(|w| NAME_VARIANTS.contains(&w.as_str())) {
+        return true;
+    }
+    let mut at = 0;
+    while at < words.len() - 1 && LEAD_FILLER.contains(&words[at].as_str()) {
+        at += 1;
+    }
+    let first = words[at].as_str();
+    let second = words.get(at + 1).map(String::as_str).unwrap_or("");
+    if STARTERS.contains(&first) {
+        // "right" and "no" alone are replies to a person, not instructions.
+        return !(words.len() - at <= 1 && matches!(first, "right" | "no" | "not" | "wait" | "but" | "again"));
+    }
+    // Plain retelling of a conversation with someone else ("yes so I was telling her ...") is still not for Jarvis.
+    let joined = format!(" {} ", words.join(" "));
+    if [" was telling ", " i told her ", " i told him ", " she said ", " he said ", " they said ", " told me that "]
+        .iter()
+        .any(|p| joined.contains(p))
+    {
+        return false;
+    }
+    // Joel 18 Dec 2026 8:42pm: "Sometimes it would say that one of the things I said was ignored as it wasn't for it,
+    // even though it was." Default is now YES: only plain talk about other people or a bare reaction is left out.
+    match first {
+        "i" | "id" | "i'd" | "i'll" | "i'm" | "we" | "we'd" => {
+            !matches!(second, "was" | "told" | "think" | "thought" | "mean" | "guess" | "know" | "just" | "had" | "saw")
+        }
+        "he" | "she" | "they" | "he's" | "she's" | "they're" | "his" | "her" | "their" | "that" | "that's" | "was"
+        | "yeah" | "yep" | "yup" | "nah" | "haha" | "lol" | "hmm" | "mm" | "mhm" | "bye" => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dismiss_phrases() {
+        for yes in [
+            "dismiss Jarvis",
+            "Dismiss, Jarvis.",
+            "okay dismiss jarvis please",
+            "Dismissed Jarvis",
+            "dismiss Jervis",
+            "dismiss Travis",
+            "You are dismissed",
+            "you're dismissed.",
+            "You\u{2019}re dismissed",
+            "your dismissed",
+        ] {
+            assert!(is_dismiss(yes), "{yes:?} should dismiss");
+        }
+        for no in [
+            "dismiss the notification",
+            "I dismissed it",
+            "open Jarvis",
+            "dismiss",
+            "jarvis",
+            "you are done",
+            "",
+        ] {
+            assert!(!is_dismiss(no), "{no:?} must not dismiss");
+        }
+    }
+
+    #[test]
+    fn stop_words_are_bare_only() {
+        assert!(is_stop("Stop."));
+        assert!(is_stop("cancel"));
+        assert!(is_stop("stop it!"));
+        assert!(!is_stop("stop the music"));
+        assert!(!is_stop("don't stop"));
+    }
+
+    #[test]
+    fn junk_outputs_are_dropped() {
+        assert!(is_junk(""));
+        assert!(is_junk("Thank you."));
+        assert!(is_junk("  Okay. "));
+        assert!(!is_junk("open claude"));
+    }
+
+    #[test]
+    fn annotations_are_stripped() {
+        assert_eq!(clean_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_transcript(" Open  Claude (music) now"), "Open Claude now");
+        assert_eq!(clean_transcript("*sighs* close tab"), "close tab");
+        assert_eq!(clean_transcript("close [unfinished"), "close");
+    }
+
+    #[test]
+    fn classify_covers_each_case() {
+        assert_eq!(classify("[BLANK_AUDIO]"), Utterance::Nothing);
+        assert_eq!(classify("Thank you."), Utterance::Nothing);
+        assert_eq!(classify("Dismiss Jarvis."), Utterance::Dismiss);
+        assert_eq!(classify("(clears throat) you are dismissed"), Utterance::Dismiss);
+        assert_eq!(classify("Stop"), Utterance::Stop);
+        assert_eq!(classify(" Open Claude Duet. "), Utterance::Command("Open Claude Duet.".into()));
+    }
+
+    #[test]
+    fn plain_talk_between_people_is_not_addressed_to_jarvis() {
+        for chatter in [
+            "Yeah so I told her the meeting moved to Thursday afternoon.",
+            "She said she is coming over tomorrow.",
+            "And then he just left.",
+            "Right.",
+            "That was a really good game last night.",
+            "Yes so I was telling her",
+        ] {
+            assert!(!addressed(chatter), "{chatter}");
+        }
+    }
+
+    #[test]
+    fn instructions_questions_and_the_name_are_addressed() {
+        for line in [
+            "Open the calendar and add lunch with Sam.",
+            "What time is it?",
+            "Can you find the cheapest flight to Melbourne",
+            "Hey Jarvis, she said she is coming",
+            "I want you to open Discord",
+            "Also make it bold",
+            "Please close this window",
+            // Joel 18 Dec 2026: things he said to it that were wrongly ignored
+            "MrBeast on Instagram",
+            "Myself",
+            "WhatsApp please",
+            "The one at the top",
+            "Message to myself saying hi",
+            "Instagram now",
+            "I said open WhatsApp",
+        ] {
+            assert!(addressed(line), "{line}");
+        }
+    }
+}

@@ -1,0 +1,347 @@
+//! Windows speech engine: cpal microphone (through the audio backend) -> energy VAD and chunking
+//! -> whisper.cpp (whisper-rs) on a worker thread. Fully local; nothing leaves the PC.
+//!
+//! The microphone is open only while listening: dropping the capture stream closes it.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, mpsc as std_mpsc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+use futures::StreamExt;
+use tokio::sync::{mpsc, watch};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+
+use super::{
+    VoiceEvent,
+    interim::{Job, Pacer, coalesce},
+    phrase::clean_transcript,
+    resample::i16_to_f32,
+    vad::{Endpointer, Framer},
+};
+use crate::audio::AudioBackend;
+
+/// Nudges whisper toward the words the router and the dismiss phrases expect.
+const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. \
+Next tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. \
+Scroll down. Dismiss Jarvis. You are dismissed.";
+
+/// whisper.cpp wants at least one second of audio.
+const MIN_SAMPLES: usize = 17_600;
+
+fn threads() -> i32 {
+    thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32
+}
+
+fn load(model: &Path) -> Result<WhisperState, String> {
+    let path = model.to_str().ok_or("model path is not valid UTF-8")?;
+    let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
+        .map_err(|e| format!("could not load speech model: {e}"))?;
+    ctx.create_state().map_err(|e| format!("could not start speech model: {e}"))
+}
+
+/// Encoder window for a clip: whisper's encoder always runs a 30 s window (1500 positions, 50 per
+/// second) unless told otherwise, which made a 2 s command cost the same as 30 s of speech. Size it
+/// to the clip plus a margin, never below 512 positions (about 10 s) so accuracy holds.
+pub fn audio_ctx_for(samples: usize) -> i32 {
+    let need = samples * 50 / 16_000 + 128;
+    let rounded = need.div_ceil(64) * 64;
+    rounded.clamp(512, 1500) as i32
+}
+
+/// whisper's own doubt that a finished sentence holds speech (its no-speech probability) above which Jarvis
+/// treats the words as unsure.
+const UNSURE_NO_SPEECH: f32 = 0.8;
+
+fn transcribe(state: &mut WhisperState, audio: &[f32]) -> Result<String, String> {
+    transcribe_with_doubt(state, audio).map(|(text, _)| text)
+}
+
+/// The words and the highest no-speech probability of any segment.
+fn transcribe_with_doubt(state: &mut WhisperState, audio: &[f32]) -> Result<(String, f32), String> {
+    let started = std::time::Instant::now();
+    let mut samples = audio.to_vec();
+    if samples.len() < MIN_SAMPLES {
+        samples.resize(MIN_SAMPLES, 0.0);
+    }
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some("en"));
+    params.set_translate(false);
+    params.set_no_context(true);
+    params.set_single_segment(true);
+    params.set_suppress_blank(true);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_n_threads(threads());
+    params.set_initial_prompt(HINT);
+    params.set_audio_ctx(audio_ctx_for(samples.len()));
+    params.set_no_timestamps(true);
+    params.set_temperature_inc(0.0);
+    // Jarvis 1.3.0: the fast and the accurate model never run at once. Both use every core, and on the real-voice
+    // test two passes together took 4 s where one alone takes well under 1 s. The quick read is queued first
+    // (210 ms of quiet against the final's 540 ms), so it goes first.
+    static CPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let cpu = CPU.lock().unwrap_or_else(|e| e.into_inner());
+    state.full(params, &samples).map_err(|e| e.to_string())?;
+    drop(cpu);
+    let mut text = String::new();
+    let mut doubt = 0f32;
+    for segment in state.as_iter() {
+        doubt = doubt.max(segment.no_speech_probability());
+        text.push_str(&segment.to_str_lossy().map_err(|e| e.to_string())?);
+        text.push(' ');
+    }
+    tracing::info!(target: "jarvis::voice", "transcribed {:.1}s of audio in {} ms", samples.len() as f64 / 16_000.0, started.elapsed().as_millis());
+    Ok((clean_transcript(&text), doubt))
+}
+
+/// One-shot transcription of 16 kHz mono samples. Used by `jarvis transcribe` (the CI self-test).
+pub fn transcribe_samples(model: &Path, audio: &[f32]) -> Result<String, String> {
+    let mut state = load(model)?;
+    let t = std::time::Instant::now();
+    let text = transcribe(&mut state, audio);
+    eprintln!("jarvis: {} | transcribe_ms={}", whisper_rs::print_system_info(), t.elapsed().as_millis());
+    text
+}
+
+#[cfg(test)]
+mod ctx_tests {
+    use super::audio_ctx_for;
+    #[test]
+    fn short_clips_get_a_small_window_long_ones_the_full_one() {
+        assert_eq!(audio_ctx_for(32_000), 512);
+        assert_eq!(audio_ctx_for(16_000 * 12), 768);
+        assert_eq!(audio_ctx_for(16_000 * 15), 896);
+        assert_eq!(audio_ctx_for(16_000 * 40), 1500);
+    }
+}
+
+pub struct Engine {
+    listen: watch::Sender<bool>,
+}
+
+impl Engine {
+    /// Starts the model loader and the capture task. `model` is `None` when no file was found: the
+    /// engine then reports `Unavailable` instead of listening. Must be called inside a tokio runtime.
+    pub fn start(
+        model: Option<PathBuf>,
+        audio: Arc<dyn AudioBackend>,
+        events: mpsc::UnboundedSender<VoiceEvent>,
+    ) -> Self {
+        let (listen, listen_rx) = watch::channel(false);
+        let (utterances, utterance_rx) = std_mpsc::channel::<Job>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let worker_busy = busy.clone();
+        let sink = events.clone();
+        let ready = model.is_some();
+        // Jarvis 1.3.0 (Joel 18 Dec 2026 10:20pm: about 1.5 s from his last word): readings of a sentence still
+        // being spoken run on the small fast model (ggml-tiny.en.bin, when shipped next to the main one) in their
+        // own thread, so they never wait behind, or delay, the accurate final pass. The final still uses the main
+        // model and still decides anything a reading did not already settle.
+        let fast_model = model
+            .as_ref()
+            .and_then(|m| Some(m.parent()?.join("ggml-tiny.en.bin")))
+            .filter(|f| f.is_file() && Some(f) != model.as_ref());
+        let interims = fast_model.map(|fast| {
+            let (tx, rx) = std_mpsc::channel::<Job>();
+            let (sink, busy) = (events.clone(), busy.clone());
+            let _ = thread::Builder::new().name("jarvis-stt-fast".into()).spawn(move || {
+                let Ok(mut state) = load(&fast) else {
+                    return;
+                };
+                tracing::info!(target: "jarvis::voice", "fast readings on {}", fast.display());
+                while let Ok(first) = rx.recv() {
+                    let mut newest = first;
+                    while let Ok(more) = rx.try_recv() {
+                        newest = more;
+                    }
+                    let (audio, tail) = match newest {
+                        Job::Interim(audio) => (Some(audio), false),
+                        Job::Tail(audio) => (Some(audio), true),
+                        Job::Final(_) => (None, false),
+                    };
+                    if let Some(audio) = audio
+                        && let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                        && !text.trim().is_empty()
+                        && sink.send(if tail { VoiceEvent::Tail(text) } else { VoiceEvent::Partial(text) }).is_err()
+                    {
+                        return;
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                }
+            });
+            tx
+        });
+        let spawned = thread::Builder::new().name("jarvis-stt".into()).spawn(move || {
+            let Some(model) = model else {
+                let _ = sink.send(VoiceEvent::Unavailable(super::model::describe(None)));
+                return;
+            };
+            let _ = sink.send(VoiceEvent::Loading);
+            let mut state = match load(&model) {
+                Ok(state) => state,
+                Err(message) => {
+                    let _ = sink.send(VoiceEvent::Unavailable(message));
+                    return;
+                }
+            };
+            let _ = sink.send(VoiceEvent::Ready);
+            while let Ok(first) = utterance_rx.recv() {
+                // Readings of a sentence still being spoken go stale the moment a newer one or the final arrives.
+                let mut batch = vec![first];
+                while let Ok(more) = utterance_rx.try_recv() {
+                    batch.push(more);
+                }
+                for job in coalesce(batch) {
+                    match job {
+                        Job::Interim(audio) => {
+                            if let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                                && !text.trim().is_empty()
+                                && sink.send(VoiceEvent::Partial(text)).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Job::Tail(audio) => {
+                            if let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                                && !text.trim().is_empty()
+                                && sink.send(VoiceEvent::Tail(text)).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Job::Final(audio) => {
+                            let (text, doubt) = transcribe_with_doubt(&mut state, &audio).unwrap_or_else(|e| {
+                                tracing::warn!(target: "jarvis::voice", "transcription failed: {e}");
+                                (String::new(), 0.0)
+                            });
+                            // Always report, even an empty result, so the pill stops showing "Hearing you".
+                            let event = if doubt > UNSURE_NO_SPEECH && !text.trim().is_empty() {
+                                VoiceEvent::Unsure(text)
+                            } else {
+                                VoiceEvent::Heard(text)
+                            };
+                            if sink.send(event).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                worker_busy.store(false, Ordering::SeqCst);
+            }
+        });
+        if let Err(e) = spawned {
+            let _ = events.send(VoiceEvent::Unavailable(format!("speech thread: {e}")));
+        } else if ready {
+            tokio::spawn(capture_loop(audio, listen_rx, utterances, interims, events, busy));
+        }
+        Self { listen }
+    }
+
+    pub fn set_listening(&self, on: bool) {
+        self.listen.send_replace(on);
+    }
+}
+
+async fn capture_loop(
+    audio: Arc<dyn AudioBackend>,
+    mut listen: watch::Receiver<bool>,
+    utterances: std_mpsc::Sender<Job>,
+    interims: Option<std_mpsc::Sender<Job>>,
+    events: mpsc::UnboundedSender<VoiceEvent>,
+    busy: Arc<AtomicBool>,
+) {
+    loop {
+        if listen.wait_for(|on| *on).await.is_err() {
+            return;
+        }
+        let failed = session(&audio, &mut listen, &utterances, interims.as_ref(), &events, &busy).await;
+        if failed && listen.wait_for(|on| !*on).await.is_err() {
+            return;
+        }
+    }
+}
+
+pub const SILENT_MIC: &str = "Jarvis hears only silence from your microphone. In Windows Settings, open Privacy & security, then Microphone, and turn on Let desktop apps access your microphone. Also check the right microphone is the default.";
+
+/// Runs until listening is switched off (returns false) or the microphone fails (returns true).
+async fn session(
+    audio: &Arc<dyn AudioBackend>,
+    listen: &mut watch::Receiver<bool>,
+    utterances: &std_mpsc::Sender<Job>,
+    interims: Option<&std_mpsc::Sender<Job>>,
+    events: &mpsc::UnboundedSender<VoiceEvent>,
+    busy: &AtomicBool,
+) -> bool {
+    let mut stream = audio.capture_16k();
+    let mut framer = Framer::default();
+    let mut endpointer = Endpointer::new();
+    let mut pacer = Pacer::default();
+    // Joel 18 Dec 2026: the pill said Listening while nothing he said did anything. When Windows blocks the
+    // microphone (privacy setting) or the default input is a dead device, capture delivers exact zeros; a real
+    // microphone in a quiet room never does. After 3 s of pure zeros, say so on the pill instead of "Listening".
+    let mut silent_samples: usize = 0;
+    let mut silence_told = false;
+    loop {
+        tokio::select! {
+            chunk = stream.next() => match chunk {
+                Some(Ok(pcm)) => {
+                    if !silence_told {
+                        if pcm.iter().all(|s| *s == 0) {
+                            silent_samples += pcm.len();
+                        } else {
+                            silent_samples = 0;
+                        }
+                        if silent_samples >= 16_000 * 3 {
+                            silence_told = true;
+                            tracing::warn!(target: "jarvis::voice", "microphone delivers only silence");
+                            let _ = events.send(VoiceEvent::Mic(SILENT_MIC.into()));
+                        }
+                    }
+                    for frame in framer.push(&i16_to_f32(&pcm)) {
+                        let was_talking = endpointer.talking();
+                        if let Some(sentence) = endpointer.feed(&frame) {
+                            let _ = utterances.send(Job::Final(sentence));
+                        }
+                        // Jarvis 1.3.0 tail read: the first ~210 ms pause in a sentence reads it at once, even while an
+                        // older interim is still being read (the worker drops stale readings).
+                        let tail = endpointer.quiet_frames() == super::vad::TAIL_QUIET_FRAMES
+                            && endpointer.buffered_frames() >= 20;
+                        if (tail || pacer.due(endpointer.talking(), endpointer.buffered_frames(), busy.load(Ordering::SeqCst)))
+                            && let Some(so_far) = endpointer.snapshot()
+                        {
+                            busy.store(true, Ordering::SeqCst);
+                            let job = if tail { Job::Tail(so_far) } else { Job::Interim(so_far) };
+                            match interims {
+                                Some(fast) => { let _ = fast.send(job); }
+                                None => { let _ = utterances.send(job); }
+                            }
+                        }
+                        if !was_talking && endpointer.talking() {
+                            let _ = events.send(VoiceEvent::Hearing);
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    let _ = events.send(VoiceEvent::Mic(format!("Microphone problem: {error}")));
+                    return true;
+                }
+                None => {
+                    let _ = events.send(VoiceEvent::Mic("The microphone stopped".into()));
+                    return true;
+                }
+            },
+            changed = listen.changed() => {
+                if changed.is_err() || !*listen.borrow() {
+                    return false;
+                }
+            }
+        }
+    }
+}
