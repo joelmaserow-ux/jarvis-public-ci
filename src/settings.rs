@@ -5,6 +5,7 @@
 //! instructions = "Always reply in British English."   # sent with every task
 //! shortcut = "ctrl+space"     # ctrl+space, alt+space, ctrl+shift+space or ctrl+alt+j
 //! action_speed = "balanced"   # deliberate, balanced or fast
+//! follow_me = true            # true: Jarvis brings its windows to the front; false: it works in the background
 //! ```
 //! The Settings window writes this file at once; the next task picks it up with no restart.
 //! Under the CI test hook the file is only read from JARVIS_TEST_SETTINGS.
@@ -21,6 +22,13 @@ pub struct Settings {
     pub shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_speed: Option<String>,
+    /// Jarvis 1.5.1: true (the default) means Jarvis brings its windows to the front and the screen follows it.
+    /// false means it works in its own browser window in the background and does not take over the screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_me: Option<bool>,
+    /// Jarvis 1.5.7: false turns the Haiku fast lane off (short one-step commands then use the normal model too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_lane: Option<bool>,
 }
 
 /// The keys that can open Jarvis from any app.
@@ -206,6 +214,19 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|_| "Jarvis could not save your settings file.".to_string())
 }
 
+/// Is Follow me on? Read fresh each time so the toggle applies at once.
+pub fn follow_me() -> bool {
+    load().follow_me()
+}
+
+/// Flip Follow me and save. Returns the new value.
+pub fn set_follow_me(on: bool) -> Result<bool, String> {
+    let mut s = load();
+    s.follow_me = Some(on);
+    save(&s)?;
+    Ok(on)
+}
+
 /// The pace for the next physical step. Read fresh each time so a change applies at once.
 pub fn pace() -> Pace {
     load().action_speed().pace()
@@ -227,6 +248,15 @@ impl Settings {
 
     pub fn action_speed(&self) -> ActionSpeed {
         self.action_speed.as_deref().and_then(ActionSpeed::parse).unwrap_or(ActionSpeed::Balanced)
+    }
+
+    pub fn follow_me(&self) -> bool {
+        self.follow_me.unwrap_or(true)
+    }
+
+    /// Is the Haiku fast lane allowed? On unless the setting says false.
+    pub fn fast_lane(&self) -> bool {
+        self.fast_lane.unwrap_or(true)
     }
 
     /// Standing instructions, trimmed and capped so a huge file cannot swamp every turn.
@@ -259,6 +289,8 @@ mod tests {
             instructions: Some("Be brief.".into()),
             shortcut: Some(Shortcut::CtrlAltJ.key().into()),
             action_speed: Some(ActionSpeed::Fast.key().into()),
+            follow_me: Some(false),
+            fast_lane: Some(false),
         };
         let text = toml::to_string(&s).unwrap();
         let (back, notes) = check(&text);
@@ -267,6 +299,10 @@ mod tests {
         assert_eq!(back.shortcut(), Shortcut::CtrlAltJ);
         assert_eq!(back.action_speed(), ActionSpeed::Fast);
         assert_eq!(back.model_speed(), ModelSpeed::Smartest);
+        assert!(!back.follow_me());
+        assert!(!back.fast_lane());
+        assert!(Settings::default().fast_lane());
+        assert!(Settings::default().follow_me(), "Follow me is on unless the person turns it off");
         assert!(ActionSpeed::Fast.pace().glide < ActionSpeed::Deliberate.pace().glide);
         assert!(ActionSpeed::Fast.pace().per_char < ActionSpeed::Deliberate.pace().per_char);
     }
