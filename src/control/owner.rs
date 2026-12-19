@@ -20,11 +20,8 @@ use review::Pending;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
-/// FOUNDER-RULE Joel 18 Dec 2026 9:51am: "It should only stop doing a task when I tell it to stop doing the task,
-/// or pause, or dismiss it". The user's own mouse or keys PAUSE a running brain task; it carries on by itself
-/// once they have been still this long (Skydive parity #7).
-pub(super) const HOLD_QUIET: Duration = Duration::from_millis(1500);
-const HELD_NOTE: &str = "Paused: the user took the mouse or keyboard, so this step was not finished. Control is back now. Take a fresh look at the screen, then carry on with the same task.";
+/// Words sent to the brain when the person taps Resume on a paused task.
+const CONTINUE_NOTE: &str = "The person paused you and has now pressed Resume. Continue the same task from the current screen. Take a fresh look first, the screen may have changed. The task was: ";
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 
@@ -115,9 +112,15 @@ pub(super) struct Owner {
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
     shapes: Vec<OverlayShape>,
+    /// When Jarvis last added a drawing (1.5.1: "undo that" removes it).
+    drawn_at: Option<Instant>,
     last_escape: Option<Instant>,
-    takeover_until: Option<Instant>,
-    hold_until: Option<Instant>,
+    /// The instruction of the brain task now running, kept so a pause can be resumed (Jarvis 1.5.1).
+    task_text: Option<String>,
+    /// A paused task waiting for Resume.
+    paused_task: Option<String>,
+    /// Set by `resume` so the continue turn keeps the original instruction as the task.
+    resuming: Option<String>,
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
     active_command: Option<String>,
@@ -162,9 +165,11 @@ impl Owner {
             audio,
             models,
             shapes: Vec::new(),
+            drawn_at: None,
             last_escape: None,
-            takeover_until: None,
-            hold_until: None,
+            task_text: None,
+            paused_task: None,
+            resuming: None,
             repeats: gate::RepeatGuard::default(),
             pending: None,
             active_command: None,
@@ -195,18 +200,11 @@ impl Owner {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
             }
-            let holding = self.hold_until;
             let deadline = self
                 .pending
                 .as_ref()
                 .map(|review| review.prompt.deadline)
-                .or_else(|| {
-                    // A paused task is not charged for the user's time on the mouse.
-                    holding
-                        .is_none()
-                        .then(|| self.dialogue.as_ref().map(|brain| brain.deadline))
-                        .flatten()
-                });
+                .or_else(|| self.dialogue.as_ref().map(|brain| brain.deadline));
             let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
             let has_pending = self.pending.is_some();
             let can_request = self.job.is_none();
@@ -226,9 +224,6 @@ impl Owner {
                         ModelError::DeadlineExceeded.to_string()
                     }).await;
                 }
-                _ = async { tokio::time::sleep_until(holding.unwrap()).await }, if holding.is_some() => {
-                    self.end_hold().await;
-                }
                 Some(input) = inputs.next() => match input {
                     Ok(event) => self.input(event).await,
                     Err(_) => { let _ = self.interrupt(Terminated).await; }
@@ -246,7 +241,7 @@ impl Owner {
                     &mut self.playback,
                     &mut self.job,
                     &mut self.speech,
-                    has_pending || holding.is_some(),
+                    has_pending,
                 ), if has_work => match work {
                     TurnWork::Dialogue(event) => self.brain_event(event).await,
                     TurnWork::Playback(result) => {
@@ -340,6 +335,22 @@ impl Owner {
             Control::Resume(reply) => {
                 let _ = reply.send(self.resume().await);
             }
+            Control::Pause(reply) => {
+                let result = if self.status.state == Running { self.interrupt(Paused).await } else { Ok(()) };
+                let _ = reply.send(result);
+            }
+            Control::UndoDrawing(reply) => {
+                let recent = self.drawn_at.is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(120));
+                let undone = recent && self.shapes.pop().is_some();
+                if undone {
+                    self.status.scene_revision += 1;
+                    if self.shapes.is_empty() {
+                        self.drawn_at = None;
+                    }
+                    let _ = self.present().await.inspect_err(|error| self.report_error(error));
+                }
+                let _ = reply.send(Ok(undone));
+            }
             Control::Interrupt(envelope, update, reply) => {
                 self.submit(envelope, update, reply.into()).await;
             }
@@ -390,58 +401,33 @@ impl Owner {
         }
     }
 
+    /// FOUNDER-RULE Joel 19 Dec 2026: "When I move my mouse I don't want it to just stop working."
+    /// Physical mouse and keyboard input NEVER pauses or cancels a task. The only input gestures that act are
+    /// the double Escape (stop) and a single Escape while a confirm prompt is showing (back out of the prompt).
     async fn input(&mut self, event: InputEvent) {
         if event.source == InputSource::Synthetic {
             return;
         }
-        // Physical events can queue while a local speech interruption drains.
-        let holding = self.hold_until.is_some();
-        let running = self.status.state == Running
-            || holding
-            || (self.status.state == Listening
-                && self.takeover_until.is_some_and(|until| event.at <= until));
-        let takeover = match event.kind {
-            // Esc in the text box belongs to the text box, not to the stop gesture.
-            InputKind::Key { key, pressed: true }
-                if (key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"))
-                    && self.status.state != Editing =>
-            {
-                if self
-                    .last_escape
-                    .replace(event.at)
-                    .and_then(|last| event.at.checked_duration_since(last))
-                    .is_some_and(|gap| gap <= self.config.double_escape_window)
-                {
-                    self.last_escape = None;
-                    let _ = self.interrupt(Terminated).await;
-                    return;
-                }
-                self.status.state == Reviewing
-            }
-            InputKind::Key { pressed, .. } => pressed,
-            // While reviewing, the user owns the pointer and must reach the Pill.
-            InputKind::Motion { dx, dy } => running && dx.hypot(dy) > self.config.deadband_px,
-            InputKind::Button {
-                pressed,
-                on_overlay,
-                ..
-            } => pressed && !on_overlay,
-            InputKind::Scroll { delta } => delta != 0,
+        let InputKind::Key { key, pressed: true } = event.kind else {
+            return;
         };
-        if takeover && holding {
-            // Still busy: keep the task paused until they stop.
-            self.hold_until = Some(Instant::now() + HOLD_QUIET);
-            return;
-        }
-        if takeover
-            && self.status.state == Running
-            && self.pending.is_none()
-            && self.dialogue.is_some()
+        // Esc in the text box belongs to the text box, not to the stop gesture.
+        if !(key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"))
+            || self.status.state == Editing
         {
-            self.hold().await;
             return;
         }
-        if takeover && (running || self.status.state == Reviewing) {
+        if self
+            .last_escape
+            .replace(event.at)
+            .and_then(|last| event.at.checked_duration_since(last))
+            .is_some_and(|gap| gap <= self.config.double_escape_window)
+        {
+            self.last_escape = None;
+            let _ = self.interrupt(Terminated).await;
+            return;
+        }
+        if self.status.state == Reviewing {
             let _ = self.interrupt(Paused).await;
         }
     }
@@ -453,72 +439,24 @@ impl Owner {
         self.interrupt(Editing).await
     }
 
-    /// Pause a running brain task for the user's own mouse or keys, keeping the task (Skydive parity #7).
-    async fn hold(&mut self) {
-        self.hold_until = Some(Instant::now() + HOLD_QUIET);
-        // Cancel only the in-flight step; the brain stream has its own token and stays open.
-        self.token.cancel();
-        self.token = CancellationToken::new();
-        self.active_command = None;
-        let drained = match self.job.take() {
-            Some(job) => Some(job.await),
-            None => None,
-        };
-        if let Err(error) = self.desktop.release_all_inputs().await {
-            self.report_error(error);
-        }
-        self.own_frames.clear();
-        self.brain_step_from = None;
-        if let Some((work, completion)) = drained {
-            self.last = work.last;
-            self.capture_request = work.capture_request;
-            self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
-            let note = self.nack(HELD_NOTE);
-            match completion {
-                Completion::Proposed(reply, _)
-                | Completion::Rechecked(reply, _)
-                | Completion::Submitted(reply, _)
-                | Completion::Annotated(reply, _, _) => self.respond(reply, Ok(note)),
-                Completion::Prompt(reply, _) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(ModelError::Cancelled.into()));
-                    }
-                }
-                Completion::Observed(reply, _) => {
-                    let _ = reply.send(Err(ModelError::Cancelled.into()));
-                }
-            }
-        }
-        self.status.state = Paused;
-        let _ = self.present().await.inspect_err(|error| self.report_error(error));
-    }
-
-    async fn end_hold(&mut self) {
-        self.hold_until = None;
-        if self.status.state != Paused || self.dialogue.is_none() {
-            return;
-        }
-        self.status.state = Running;
-        let timeout = self.config.model_timeout;
-        if let Some(brain) = self.dialogue.as_mut() {
-            brain.deadline = Instant::now() + timeout;
-        }
-        let _ = self.present().await.inspect_err(|error| self.report_error(error));
-    }
-
     async fn resume(&mut self) -> Result<(), ControlError> {
-        if self.hold_until.is_some() {
-            self.end_hold().await;
-            return Ok(());
-        }
         if self.status.state == Reviewing {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
             self.last_escape = None;
+            let task = self.paused_task.take();
+            let resumable = self.status.state != Terminated;
             self.status.state = Ready;
             self.listen();
             self.present().await?;
+            // Jarvis 1.5.1 (Joel 19 Dec 2026): Resume carries on with the held task, it never needs the
+            // task said again. A fresh screenshot turn goes to the brain.
+            if let (Some(task), true) = (task, resumable) {
+                self.resuming = Some(task.clone());
+                self.command(format!("{CONTINUE_NOTE}{task}"), None).await;
+                self.resuming = None;
+            }
         }
         Ok(())
     }
@@ -531,8 +469,6 @@ impl Owner {
         self.brain_step_from = None;
         self.instant_turn = false;
         self.audio_queue.clear();
-        self.takeover_until = None;
-        self.hold_until = None;
         self.token.cancel();
         self.dialogue = None;
         self.speech = None;
@@ -551,7 +487,14 @@ impl Owner {
     }
 
     async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
-        let leaving_running = self.status.state == Running && state == Listening;
+        // A paused or edited task stays resumable; every other state ends it.
+        let carried = if matches!(state, Paused | Editing) {
+            self.task_text.take().or(self.paused_task.take())
+        } else {
+            self.task_text = None;
+            None
+        };
+        self.paused_task = carried;
         self.retire_generation();
         self.status.scene_revision += 1;
         self.status.state = state;
@@ -559,7 +502,8 @@ impl Owner {
         self.pending = None;
         self.status.observation_id = None;
         self.last = None;
-        self.shapes.clear();
+        // FOUNDER-RULE Joel 19 Dec 2026: a drawing stays until he says clear (or Jarvis clears it); speaking again no longer wipes it.
+        // FIX-CLASS drawing-wiped-on-next-utterance OWNER: control/owner.rs interrupt TEST: cargo test --test control_suite drawing_stays
         // Poll cancellation while releasing. An in-flight apply may still hold
         // the backend lock that release_all_inputs needs. A hidden HUD also
         // needs its paired restore before we present the new state.
@@ -616,9 +560,6 @@ impl Owner {
             self.present()
                 .await
                 .inspect_err(|error| self.report_error(error))?;
-        }
-        if leaving_running {
-            self.takeover_until = Some(Instant::now());
         }
         released?;
         flushed?;
@@ -708,6 +649,9 @@ impl Owner {
             }
             Completion::Annotated(reply, result, receipt) => {
                 let result = result.map(|shapes| {
+                    if shapes.len() > self.shapes.len() {
+                        self.drawn_at = Some(Instant::now());
+                    }
                     self.shapes = shapes;
                     self.status.scene_revision += 1;
                     receipt.unwrap_or_else(|| self.ack())

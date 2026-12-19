@@ -45,7 +45,7 @@ pub(super) fn declarations() -> Vec<Value> {
             "{description} Use at most one drawing tool call per turn. Use annotate for up to 16 shapes in one update."
         )
     };
-    vec![
+    let mut list = vec![
         function(
             "move",
             "Move the pointer to a target.",
@@ -67,7 +67,7 @@ pub(super) fn declarations() -> Vec<Value> {
         ),
         function(
             "scroll",
-            "Scroll at a target. Positive delta scrolls up, negative delta scrolls down.",
+            "Scroll at a target by mouse-wheel notches (one notch is about 100 pixels; 3 to 10 is usual, at most 25). Positive delta scrolls up, negative delta scrolls down. For a long page jump use key End, PageDown or Ctrl+F instead.",
             json!({"target":target,"delta":signed}),
             &["target", "delta"],
         ),
@@ -138,7 +138,7 @@ pub(super) fn declarations() -> Vec<Value> {
             "Draw up to 16 shapes in one update. Use at most one drawing tool call per turn. Points use [0,1], boxes use desktop pixels, and radius_px > 0.",
             json!({"shapes":{
                 "type":"array",
-                "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, label, point, or text.",
+                "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, label, point, text, or art. circle/box/arrow are plain outlines. To DRAW something in colour (a rocket, a house, a logo) use art: one art item holds up to 60 parts. Each part is {\"shape\":\"polygon\"|\"line\"|\"disc\",\"points\":[{x,y},...] (polygon 3+, line 2+, disc 1 centre),\"radius_px\":N (disc only),\"color\":\"red\" or \"#rrggbb\" (every part its own colour),\"filled\":true,\"anim\":\"none\"|\"flicker\" (flames)|\"pulse\"|\"fade\"|{\"type\":\"move\",\"dx\":0,\"dy\":-0.4,\"secs\":3,\"repeat\":false} (slide by fractions of the screen; give every part of one object the same move so it travels as one)}. Points are screen fractions in [0,1]. Drawings stay on screen until the person says clear. You cannot do 3D, shading or free curves: say so plainly instead of guessing.",
                 "items":{"type":"object","properties":{
                     "circle":{"type":"object","properties":{
                         "center":point,"radius_px":{"type":"number"}
@@ -147,7 +147,8 @@ pub(super) fn declarations() -> Vec<Value> {
                     "arrow":{"type":"object","properties":{"from":point,"to":point},"required":["from","to"]},
                     "label":{"type":"object","properties":{"at":point,"text":string},"required":["at","text"]},
                     "point":{"type":"object","properties":{"at":point},"required":["at"]},
-                    "text":{"type":"object","properties":{"at":point,"text":string},"required":["at","text"]}
+                    "text":{"type":"object","properties":{"at":point,"text":string},"required":["at","text"]},
+                    "art":{"type":"object","properties":{"parts":{"type":"array","items":{"type":"object"}}},"required":["parts"]}
                 }}
             }}),
             &["shapes"],
@@ -161,7 +162,7 @@ pub(super) fn declarations() -> Vec<Value> {
         ),
         function(
             "semantic_action",
-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
+            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window. open_url accepts up to six links separated by spaces and opens them all as new tabs at once: when a task needs several pages (two recipes, compare two sites), open them all in ONE open_url (search links are fine, e.g. https://www.google.com/search?q=chocolate+cake+recipe), never one page per turn.",
             json!({
                 "intent":string,
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
@@ -169,7 +170,49 @@ pub(super) fn declarations() -> Vec<Value> {
             }),
             &["intent", "target", "expected_effect"],
         ),
+    ];
+    // Follow me OFF block (Jarvis 1.5.1): tools for Jarvis's own browser window. Keep this block last.
+    list.extend(browser_declarations());
+    list
+}
+
+fn browser_declarations() -> Vec<Value> {
+    let number = json!({"type":"number"});
+    let string = json!({"type":"string"});
+    let function = |name: &str, description: &str, properties: Value| {
+        json!({"name":name,"description":description,"parameters":{"type":"object","properties":properties}})
+    };
+    vec![
+        function("browser_open", "Follow me OFF only: open a web address in your own background browser window and get a screenshot of it.", json!({"url":string})),
+        function("browser_screenshot", "Follow me OFF only: a fresh screenshot of your own browser window.", json!({})),
+        function("browser_scroll", "Follow me OFF only: scroll your own browser window by dy pixels (negative is up).", json!({"dy":number})),
+        function("browser_click", "Follow me OFF only: click in your own browser window at x,y as fractions 0 to 1 of the screenshot, or on the element matching a CSS selector.", json!({"x":number,"y":number,"selector":string})),
+        function("browser_type", "Follow me OFF only: type text into the focused field of your own browser window, after clicking selector if given.", json!({"text":string,"selector":string})),
+        function("browser_eval", "Follow me OFF only: run a small JavaScript expression in your own browser window and return its value.", json!({"js":string})),
     ]
+}
+
+/// Jarvis 1.5.1 (Suite K1, real Claude): Claude sent scroll delta -1500 meaning pixels; Jarvis turned that into
+/// 1500 wheel notches at ~30 ms each and the task hung 47 s then paused. A delta of 60 or more is read as pixels
+/// or wheel units (120 per notch), and no scroll is ever more than 25 notches.
+fn notches(delta: i32) -> i32 {
+    const MAX: i32 = 25;
+    let n = if delta.abs() >= 60 { (delta.abs() + 60) / 120 } else { delta.abs() };
+    delta.signum() * n.clamp(if delta == 0 { 0 } else { 1 }, MAX)
+}
+
+#[cfg(test)]
+mod notch_tests {
+    #[test]
+    fn a_pixel_sized_scroll_is_read_as_notches_and_capped() {
+        assert_eq!(super::notches(-1500), -13);
+        assert_eq!(super::notches(-5), -5);
+        assert_eq!(super::notches(3), 3);
+        assert_eq!(super::notches(-40), -25);
+        assert_eq!(super::notches(120), 1);
+        assert_eq!(super::notches(0), 0);
+        assert_eq!(super::notches(-100000), -25);
+    }
 }
 
 // Only declared field names and numbers in numeric fields are safe to show.
@@ -271,19 +314,98 @@ fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
     })
 }
 
+/// FIX-CLASS drawing-one-colour-outline-only (7b5c0, 19 Dec 2026; FOUNDER-RULE Joel 19 Dec 2026: "rocket drawn in one
+/// colour only"): art parts carry their own colour, fill and animation. OWNER: brain/tools.rs art_parts
+/// TEST: cargo test --lib art_
+fn art_point(v: &Value, field: &str) -> Result<NormPoint, ModelError> {
+    if let Some(pair) = v.as_array().filter(|a| a.len() == 2) {
+        if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+            return Ok(NormPoint { x, y });
+        }
+    }
+    point(v, field)
+}
+
+fn art_anim(v: &Value, field: &str) -> Result<crate::overlay::art::Anim, ModelError> {
+    use crate::overlay::art::Anim;
+    let (name, body) = match v {
+        Value::Null => return Ok(Anim::None),
+        Value::String(s) => (s.as_str(), &Value::Null),
+        Value::Object(_) => (v["type"].as_str().unwrap_or("move"), v),
+        _ => return Err(invalid(format!("{field}.anim must be a word or an object"))),
+    };
+    Ok(match name {
+        "none" | "" => Anim::None,
+        "flicker" | "flame" => Anim::Flicker,
+        "pulse" => Anim::Pulse,
+        "fade" => Anim::Fade,
+        "move" | "slide" => Anim::Move {
+            dx: body["dx"].as_f64().unwrap_or(0.0),
+            dy: body["dy"].as_f64().unwrap_or(0.0),
+            secs: body["secs"].as_f64().unwrap_or(2.0),
+            repeat: body["repeat"].as_bool().unwrap_or(false),
+        },
+        other => return Err(invalid(format!("{field}.anim '{other}' is not one of none, flicker, pulse, fade, move"))),
+    })
+}
+
+pub(super) fn art_parts(value: &Value, prefix: &str) -> Result<Vec<crate::overlay::art::ArtPart>, ModelError> {
+    use crate::overlay::art::{ArtKind, ArtPart};
+    let Some(list) = value.as_array().filter(|a| !a.is_empty() && a.len() <= crate::overlay::art::MAX_PARTS) else {
+        return Err(invalid(format!("{prefix}.art.parts must hold 1 to {} parts", crate::overlay::art::MAX_PARTS)));
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (i, part) in list.iter().enumerate() {
+        let field = format!("{prefix}.art.parts[{i}]");
+        let kind = match part["shape"].as_str().unwrap_or("polygon") {
+            "polygon" | "poly" => ArtKind::Polygon,
+            "line" => ArtKind::Line,
+            "disc" | "circle" => ArtKind::Disc,
+            other => return Err(invalid(format!("{field}.shape '{other}' is not polygon, line or disc"))),
+        };
+        let points = part["points"]
+            .as_array()
+            .ok_or_else(|| invalid(format!("{field}.points must be an array")))?
+            .iter()
+            .enumerate()
+            .map(|(j, p)| art_point(p, &format!("{field}.points[{j}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let color = match part["color"].as_str() {
+            Some(name) => crate::overlay::drawing::colour_by_name(name)
+                .ok_or_else(|| invalid(format!("{field}.color '{name}' is not a colour I know: use a plain colour word or #rrggbb")))?,
+            None => [255, 255, 255],
+        };
+        let filled = part["filled"].as_bool().unwrap_or(kind != ArtKind::Line);
+        let radius_px = part["radius_px"].as_f64().unwrap_or(0.0);
+        let anim = art_anim(&part["anim"], &field)?;
+        let built = ArtPart { kind, points, radius_px, color, filled, anim };
+        if !crate::overlay::art::part_valid(&built) {
+            return Err(invalid(format!("{field} is not drawable: polygons need 3+ points, lines 2+, a disc one point and a radius, every point inside [0,1]")));
+        }
+        out.push(built);
+    }
+    if crate::testhook::enabled() {
+        use crate::overlay::art::Anim;
+        let n = |f: fn(&Anim) -> bool| out.iter().filter(|p| f(&p.anim)).count();
+        let colours: std::collections::HashSet<[u8; 3]> = out.iter().map(|p| p.color).collect();
+        crate::testhook::log_always("art_parts", format!("parts={} colours={} flicker={} pulse={} fade={} move={}", out.len(), colours.len(), n(|a| matches!(a, Anim::Flicker)), n(|a| matches!(a, Anim::Pulse)), n(|a| matches!(a, Anim::Fade)), n(|a| matches!(a, Anim::Move { .. }))));
+    }
+    Ok(out)
+}
+
 fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError> {
     let prefix = format!("shapes[{index}]");
     let Some(entries) = value.as_object().filter(|entries| entries.len() == 1) else {
         return Err(invalid(format!(
-            "{prefix} must be an object specifying exactly one of circle, box, arrow, label, point or text"
+            "{prefix} must be an object specifying exactly one of circle, box, arrow, label, point, text or art"
         )));
     };
     let (kind, body) = entries.iter().next().expect("checked len == 1");
     let kind = match kind.as_str() {
-        "circle" | "box" | "arrow" | "label" | "point" | "text" => kind.as_str(),
+        "circle" | "box" | "arrow" | "label" | "point" | "text" | "art" => kind.as_str(),
         _ => {
             return Err(invalid(format!(
-                "{prefix} must specify one of circle, box, arrow, label, point or text"
+                "{prefix} must specify one of circle, box, arrow, label, point, text or art"
             )));
         }
     };
@@ -291,6 +413,7 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
         return Err(invalid(format!("{prefix}.{kind} must be a JSON object")));
     }
     match kind {
+        "art" => Ok(OverlayShape::Art { parts: art_parts(&body["parts"], &prefix)? }),
         "circle" => Ok(OverlayShape::Circle {
             center: point(&body["center"], &format!("{prefix}.circle.center"))?,
             radius_px: body["radius_px"].as_f64().ok_or_else(|| {
@@ -324,7 +447,7 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
                 .ok_or_else(|| invalid(format!("{prefix}.text.text must be a string")))?,
         }),
         _ => Err(invalid(format!(
-            "{prefix} must specify one of circle, box, arrow, label, point or text"
+            "{prefix} must specify one of circle, box, arrow, label, point, text or art"
         ))),
     }
 }
@@ -439,6 +562,18 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 expected_effect: string("expected_effect")?,
             });
         }
+        // Follow me OFF (Jarvis 1.5.1): carried as a semantic action so the gate sees the words, and run by control.
+        tool if crate::browser::is_tool(tool) => {
+            let target = args.to_string();
+            if target.len() > 20_000 {
+                return Err(invalid("browser tool arguments are too long"));
+            }
+            return Ok(Update::SemanticAction {
+                intent: tool.into(),
+                target,
+                expected_effect: args["expected_effect"].as_str().map(String::from).unwrap_or_else(|| format!("{tool} done")),
+            });
+        }
         "text" => Action::Text(string("text")?),
         "wait" => Action::Wait(Duration::from_millis(integer(
             &args["ms"],
@@ -471,7 +606,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         },
         "scroll" => Action::Scroll {
             target: target(&args["target"], "target")?,
-            delta: integer(&args["delta"], "delta must be a signed 32-bit integer")?,
+            delta: notches(integer(&args["delta"], "delta must be a signed 32-bit integer")?),
         },
         "key" => Action::Key {
             chord: Vec::<String>::deserialize(&args["chord"]).map_err(|_| {
@@ -600,6 +735,11 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
                 }
                 OverlayShape::Point { at } | OverlayShape::Text { at, .. } => {
                     check_point(&format!("shapes[{i}].at"), *at)?;
+                }
+                OverlayShape::Art { parts } => {
+                    if !crate::overlay::art::valid(parts) {
+                        return Err(invalid(format!("shapes[{i}].art is not drawable")));
+                    }
                 }
             }
         }
@@ -818,5 +958,40 @@ mod tests {
             err.to_string().contains("shapes[0]") && !err.to_string().contains("PRIVATE"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+
+    fn rocket() -> Value {
+        json!({"shapes":[{"art":{"parts":[
+            {"shape":"polygon","points":[{"x":0.5,"y":0.3},{"x":0.54,"y":0.5},{"x":0.46,"y":0.5}],"color":"white","filled":true},
+            {"shape":"disc","points":[{"x":0.5,"y":0.4}],"radius_px":12,"color":"blue","filled":true},
+            {"shape":"polygon","points":[[0.47,0.5],[0.53,0.5],[0.5,0.58]],"color":"orange","filled":true,"anim":"flicker"},
+            {"shape":"line","points":[{"x":0.4,"y":0.7},{"x":0.6,"y":0.7}],"color":"#00ff00","anim":{"type":"move","dx":0,"dy":-0.2,"secs":3}}
+        ]}}]})
+    }
+
+    #[test]
+    fn art_a_rocket_with_colours_flames_and_a_move_is_read() {
+        let Update::SceneDelta { changes, .. } = update("annotate", rocket()).unwrap() else { panic!("not a scene delta") };
+        let OverlayShape::Art { parts } = &changes[0] else { panic!("not art") };
+        assert_eq!(parts.len(), 4);
+        let colours: std::collections::HashSet<_> = parts.iter().map(|p| p.color).collect();
+        assert!(colours.len() >= 4, "every part its own colour: {colours:?}");
+        assert!(parts[2].anim == crate::overlay::art::Anim::Flicker && parts[2].filled);
+        assert!(matches!(parts[3].anim, crate::overlay::art::Anim::Move { dy, .. } if dy < 0.0));
+    }
+
+    #[test]
+    fn art_bad_drawings_are_refused_in_plain_words() {
+        let off = json!({"shapes":[{"art":{"parts":[{"shape":"polygon","points":[{"x":0.1,"y":0.1},{"x":2.0,"y":0.1},{"x":0.3,"y":0.3}],"color":"red"}]}}]});
+        assert!(update("annotate", off).is_err());
+        let colour = json!({"shapes":[{"art":{"parts":[{"shape":"disc","points":[{"x":0.5,"y":0.5}],"radius_px":5,"color":"sparkle-blue"}]}}]});
+        assert!(format!("{:?}", update("annotate", colour).unwrap_err()).contains("sparkle-blue"));
+        let empty = json!({"shapes":[{"art":{"parts":[]}}]});
+        assert!(update("annotate", empty).is_err());
     }
 }
