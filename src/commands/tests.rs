@@ -150,3 +150,19 @@ fn matching_is_fast() {
     // 0.5 ms each in the Python test; debug builds on a slow CI box get 5 ms.
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn find_on_page_runs_locally_and_leaves_places_and_apps_alone() {
+    let c = Context::new();
+    let f = match_text("Scroll down to the recipe on both tabs.", &c, Instant::now()).unwrap();
+    assert_eq!(f.said, "scrolled to recipe on both tabs");
+    assert_eq!(f.actions.len(), 9, "{:?}", f.actions);
+    assert_eq!(f.actions[1], FastAction::Type("recipe".into()));
+    let one = match_text("Jarvis, scroll to the ingredients section please", &c, Instant::now()).unwrap();
+    assert_eq!(one.said, "scrolled to ingredients");
+    assert_eq!(one.actions.len(), 4);
+    // planted: places, vague targets, apps and plain scrolling are not finds
+    for p in ["scroll to the top", "scroll down to the bottom of the page", "scroll down", "go to youtube", "scroll to it", "scroll down to the recipe and then open youtube"] {
+        assert!(match_text(p, &c, Instant::now()).is_none_or(|f| !f.said.starts_with(crate::commands::FIND_SAID)), "{p}");
+    }
+}

@@ -205,7 +205,7 @@ impl Renderer {
         top_offset: u32,
     ) -> Result<RenderedScene, OverlayError> {
         let items = drawing::layout(&scene.shapes, scene.bounds, workspace, dock, None, drawing::Style::default());
-        let canvas = self.drawings(scene, &items, workspace, drawing::Style::default())?;
+        let canvas = self.drawings(scene, &items, workspace, drawing::Style::default(), &[])?;
         let layout = PillLayout::with_top_offset(scene, dock, top_offset);
         let pill = self.pill(&scene.pill, &layout, command)?;
         Ok(RenderedScene {
@@ -223,6 +223,7 @@ impl Renderer {
         items: &[drawing::Item],
         workspace: Rect,
         style: drawing::Style,
+        ages: &[f32],
     ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
@@ -285,6 +286,51 @@ impl Renderer {
                     if let Some(dot) = PathBuilder::from_circle(cx, cy, 4.5) {
                         stroke(&mut canvas, &dot, Color::rgba(17, 18, 20, 210), 3.0);
                         fill(&mut canvas, &dot, ACCENT);
+                    }
+                    continue;
+                }
+                OverlayShape::Art { parts } => {
+                    let age = ages.get(index).copied().unwrap_or(0.0);
+                    for part in parts {
+                        let fr = art::frame(part, age);
+                        let (dx, dy) = ((fr.dx * f64::from(scene.bounds.width)) as f32, (fr.dy * f64::from(scene.bounds.height)) as f32);
+                        let mut pts = Vec::with_capacity(part.points.len());
+                        for q in &part.points {
+                            let (x, y) = pos(*q)?;
+                            pts.push((x + dx, y + dy));
+                        }
+                        // Scale about the centre: a flame grows and shrinks, a disc pulses.
+                        let (cx, cy) = (pts.iter().map(|p| p.0).sum::<f32>() / pts.len() as f32, pts.iter().map(|p| p.1).sum::<f32>() / pts.len() as f32);
+                        let color = Color::rgba(part.color[0], part.color[1], part.color[2], (fr.alpha * 255.0) as u8);
+                        let mut b = PathBuilder::new();
+                        match part.kind {
+                            art::ArtKind::Disc => {
+                                let r = (part.radius_px as f32 * fr.scale).max(1.0);
+                                if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+                                    if part.filled {
+                                        fill(&mut canvas, &path, color);
+                                    } else {
+                                        stroke(&mut canvas, &path, color, 3.0);
+                                    }
+                                }
+                                continue;
+                            }
+                            art::ArtKind::Polygon | art::ArtKind::Line => {
+                                for (i, (x, y)) in pts.iter().enumerate() {
+                                    let (x, y) = (cx + (x - cx) * fr.scale.sqrt(), cy + (y - cy) * fr.scale);
+                                    if i == 0 { b.move_to(x, y) } else { b.line_to(x, y) }
+                                }
+                                if part.kind == art::ArtKind::Polygon {
+                                    b.close();
+                                }
+                            }
+                        }
+                        if let Some(path) = b.finish() {
+                            if part.filled && part.kind == art::ArtKind::Polygon {
+                                fill(&mut canvas, &path, color);
+                            }
+                            stroke(&mut canvas, &path, if part.filled && part.kind == art::ArtKind::Polygon { Color::rgba(17, 18, 20, (fr.alpha * 150.0) as u8) } else { color }, if part.kind == art::ArtKind::Line { 5.0 } else { 2.0 });
+                        }
                     }
                     continue;
                 }
@@ -512,6 +558,8 @@ impl Renderer {
             let text = match item {
                 menu::MenuItem::ToggleListen if listening => "Pause listening",
                 menu::MenuItem::ToggleListen => "Start listening",
+                menu::MenuItem::FollowMe if crate::settings::follow_me() => crate::ui_copy::FOLLOW_ME_MENU_ON,
+                menu::MenuItem::FollowMe => crate::ui_copy::FOLLOW_ME_MENU_OFF,
                 _ => label,
             };
             self.text(&mut p, inset(row, 12, 0), text, INK, (14.0, Weight::NORMAL, Align::Left), false);
