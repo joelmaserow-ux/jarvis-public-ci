@@ -17,7 +17,11 @@ use super::{
 use crate::control::Update;
 
 /// Longest image edge sent to Claude. Larger frames are downscaled first.
-const IMAGE_LIMIT: u32 = 1024;
+// 1.5.6 (Joel 19 Dec 2026 6:13pm spec): long edge 1280 (his 1280-1568 range, low end for speed: more pixels = more image
+// tokens = a slower Claude turn). Measure 1280 against 1568 in Suite K before going higher.
+/// Said to Claude in place of a screenshot that would be identical to the one it already has.
+const UNCHANGED_NOTE: &str = "The screen has not changed since your last screenshot (the same picture, so it is not sent again). Your last action had no visible effect yet, or the page is still loading. Look at the screenshot you already have; wait briefly or try something different.";
+const IMAGE_LIMIT: u32 = 1280;
 const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 
 fn attach_image(turn: &mut Vec<Value>, data: String) -> Result<(), ModelError> {
@@ -34,10 +38,29 @@ fn attach_image(turn: &mut Vec<Value>, data: String) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// Jarvis 1.5.2: words the user added are already queued for the brain (K9: never dropped when the task ends).
+/// Jarvis 1.5.5 (FIX-CLASS addon-hidden-behind-screenshot, Suite K9 run 50452996418: 'Scroll down a bit more' queued
+/// behind a screenshot was not seen, so Claude said Done and Jarvis stopped): screenshots queued ahead of the words are
+/// taken out of the way (kept in `seen`, the caller keeps the newest) so the words behind them are found.
+/// OWNER: brain/chat.rs TEST: cargo test --lib addon_
+fn addon_waiting<S: futures::Stream<Item = BrainInput>>(mut input: std::pin::Pin<&mut futures::stream::Peekable<S>>, seen: &mut Vec<BrainInput>) -> bool {
+    loop {
+        if matches!(input.as_mut().peek().now_or_never(), Some(Some(BrainInput::Observation { .. }))) {
+            if let Some(Some(item)) = input.as_mut().next().now_or_never() {
+                seen.push(item);
+                continue;
+            }
+        }
+        return matches!(input.as_mut().peek().now_or_never(), Some(Some(BrainInput::Text(_))));
+    }
+}
+
 /// What the brain reads when the user adds to the task it is already doing.
 pub(crate) fn steer_note(lines: &[String]) -> String {
     format!(
-        "While you were working the user added (apply it to THIS task from your next step; do not start over): {}",
+        // 1.5.1 (Suite K run 50430265032 K9): 'Scroll down a bit more' said during the last step got "Done, both tabs are
+        // scrolled" and no scroll: the note read as context. It now says the words still have to be carried out.
+        "While you were working the user added (apply it to THIS task from your next step; do not start over). These words are NOT done yet: carry them out with actions before you finish, then say what you did: {}",
         lines.join(" / ")
     )
 }
@@ -98,12 +121,23 @@ struct Transcript {
     seq: u64,
     generation: Option<u64>,
     completed: usize,
+    /// Jarvis 1.5.0 (Joel 19 Dec 2026: results faster): the task ends when these actions have run, with no second
+    /// round trip to Claude, but only when every one executed cleanly.
+    finish_after: bool,
+    failed: bool,
+    /// Jarvis 1.5.2: Claude has said the task is done; the input loop sends Finished unless words the user added
+    /// are already waiting (Suite K9 run 50435408343: an add-on that landed while the last reply streamed was lost).
+    finish_due: bool,
+    /// 1.5.6: (generation, exact frame hash) of the last screenshot Claude was given in this task.
+    last_image: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
 pub(super) struct Reply {
     pub text: String,
     pub calls: BTreeMap<u64, Call>,
+    /// Jarvis 1.5.0: Claude marked these actions as completing the task (no look at the result needed).
+    pub finish: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -149,6 +183,9 @@ impl Transcript {
             .get(self.results.len())
             .filter(|call| call.id == id)
             .ok_or_else(|| ModelError::Protocol("Unexpected tool result".into()))?;
+        if !matches!(result["status"].as_str(), Some("executed" | "verified")) || ["Contradicted", "Uncertain"].iter().any(|bad| result["verdict"].to_string().contains(bad)) {
+            self.failed = true;
+        }
         let answer =
             json!({"type":"tool_result","tool_use_id":next.id,"content":result.to_string()});
         if self.results.len() + 1 < self.pending.len() {
@@ -270,7 +307,7 @@ impl Chat {
         history.results.clear();
         if history.pending.is_empty() {
             history.completed = history.messages.len();
-            events.emit(BrainEvent::Finished).await?;
+            history.finish_due = true;
         } else {
             for (call, update) in history.pending.iter().zip(updates) {
                 events
@@ -326,6 +363,8 @@ impl Chat {
         prune_images(&mut history.messages);
         history.messages.extend(turn);
         history.messages.push(assistant);
+        history.finish_after = reply.finish && !published.is_empty();
+        history.failed = false;
         history.pending = published;
         history.results.clear();
         if !reply.text.is_empty() {
@@ -333,7 +372,7 @@ impl Chat {
         }
         if history.pending.is_empty() {
             history.completed = history.messages.len();
-            events.emit(BrainEvent::Finished).await?;
+            history.finish_due = true;
         }
         Ok(())
     }
@@ -343,6 +382,10 @@ impl Brain for Chat {
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         let client = self.clone();
         output(ctx.clone(), move |events| async move {
+            // Jarvis 1.5.1: listening has begun, so the one warm Claude Code process is made ready now.
+            if let Some(cli) = &client.cli {
+                cli.prewarm();
+            }
             let session = client
                 .transcripts
                 .sessions
@@ -354,6 +397,11 @@ impl Brain for Chat {
             let mut input = Box::pin(input.peekable());
             let mut screen = None;
             let mut steer: Vec<String> = Vec::new();
+            // FIX-CLASS addon-lost-at-task-end (1.5.2, Suite K9 run 50435408343; FOUNDER-RULE Joel 18 Dec 2026 9:26pm: "I might
+            // even add something to the job for it to do after and I don't want that to mean that it stops"): when Claude
+            // finishes while words the user added are already waiting, the task does not end; those words are its next
+            // step, marked not done yet. OWNER: brain/chat.rs TEST: cargo test --lib addon_
+            let mut carry = false;
             while let Some(item) = input.next().await {
                 let mut history = session.lock().await;
                 history.enter(ctx.generation_id)?;
@@ -373,6 +421,7 @@ impl Brain for Chat {
                             steer.push(text);
                             continue;
                         }
+                        let text = if std::mem::take(&mut carry) { steer_note(&[text]) } else { text };
                         vec![json!({"role":"user","content":text})]
                     }
                     BrainInput::ToolResult { command_id, result } => {
@@ -384,6 +433,29 @@ impl Brain for Chat {
                             continue;
                         };
                         let mut answers = answers;
+                        // FIX-CLASS task-waits-for-a-look-it-does-not-need (7b5c0, 19 Dec 2026; FOUNDER-RULE Joel 19 Dec 2026:
+                        // "results done faster"): a reply marked final ends here once its actions ran cleanly and nothing
+                        // new was said; any failure, or words added meanwhile, goes back to Claude as before.
+                        // OWNER: brain/chat.rs TEST: cargo test --lib final_
+                        if history.finish_after && !history.failed && steer.is_empty() {
+                            history.finish_after = false;
+                            history.pending.clear();
+                            history.results.clear();
+                            history.messages.extend(answers);
+                            history.completed = history.messages.len();
+                            let mut seen = Vec::new();
+                            let waiting = addon_waiting(input.as_mut(), &mut seen);
+                            if let Some(BrainInput::Observation { observation, scene_revision }) = seen.pop() {
+                                screen = Some((observation, scene_revision));
+                            }
+                            if waiting {
+                                carry = true;
+                            } else {
+                                events.emit(BrainEvent::Finished).await?;
+                            }
+                            continue;
+                        }
+                        history.finish_after = false;
                         if !steer.is_empty() {
                             attach_text(&mut answers, &steer_note(&steer))?;
                             steer.clear();
@@ -409,7 +481,7 @@ impl Brain for Chat {
                     screen = Some((observation, scene_revision));
                 }
                 let mut scene = history.scene;
-                let has_new_image = screen.is_some();
+                let mut has_new_image = screen.is_some();
                 if let Some((o, revision)) = screen.take() {
                     // 0.3.8 follow-the-window (Joel 18 Dec 2026: "message this person" in Discord went back to
                     // Instagram): every screenshot names the window that is in front right now.
@@ -418,12 +490,36 @@ impl Brain for Chat {
                     }
                     scene.observation_id = Some(o.observation_id);
                     scene.revision = revision;
-                    let image = media::jpeg(o.frame, IMAGE_LIMIT).await?;
-                    attach_image(&mut turn, image)?;
+                    // FIX-CLASS unchanged-frame-resent (1.5.6, Joel 19 Dec 2026 6:13pm: "Unchanged = nothing sent"): a frame
+                    // byte-identical to the one Claude already has in this task is not sent again; Claude is told so in
+                    // words. A new task (new generation) always gets its first screenshot. OWNER: brain/chat.rs
+                    // TEST: cargo test --lib unchanged_frame_
+                    let hash = crate::desktop::stream::exact_hash(&o.frame);
+                    if history.last_image == Some((ctx.generation_id, hash)) {
+                        has_new_image = false;
+                        crate::testhook::log_always("frame_skipped", "unchanged");
+                        attach_text(&mut turn, UNCHANGED_NOTE)?;
+                    } else {
+                        history.last_image = Some((ctx.generation_id, hash));
+                        let image = media::jpeg(o.frame, IMAGE_LIMIT).await?;
+                        attach_image(&mut turn, image)?;
+                    }
                 }
                 client
                     .respond(&ctx, &mut history, turn, scene, has_new_image, &events)
                     .await?;
+                if std::mem::take(&mut history.finish_due) {
+                    let mut seen = Vec::new();
+                    let waiting = addon_waiting(input.as_mut(), &mut seen);
+                    if let Some(BrainInput::Observation { observation, scene_revision }) = seen.pop() {
+                        screen = Some((observation, scene_revision));
+                    }
+                    if waiting {
+                        carry = true;
+                    } else {
+                        events.emit(BrainEvent::Finished).await?;
+                    }
+                }
             }
             Ok(())
         })
@@ -432,6 +528,15 @@ impl Brain for Chat {
 
 #[cfg(test)]
 mod steer_tests {
+    #[test]
+    fn addon_waiting_sees_queued_words_only() {
+        use futures::StreamExt;
+        let mut words = Box::pin(futures::stream::iter(vec![super::BrainInput::Text("scroll down a bit more".into())]).peekable());
+        let mut seen = Vec::new();
+        assert!(super::addon_waiting(words.as_mut(), &mut seen), "queued add-on must keep the task open");
+        let mut none = Box::pin(futures::stream::pending::<super::BrainInput>().peekable());
+        assert!(!super::addon_waiting(none.as_mut(), &mut seen));
+    }
     use super::*;
 
     // Skydive parity #1: words added mid-task ride along with the next tool results, not as a new task.
@@ -451,5 +556,48 @@ mod steer_tests {
     fn each_screenshot_names_the_window_in_front() {
         let w = crate::desktop::WindowInfo { id: "1".into(), title: "#general - Discord".into(), app: Some("Discord.exe".into()), bounds: None };
         assert_eq!(front_window_note(&w), "Window in front now: #general - Discord (Discord.exe)");
+    }
+}
+
+#[cfg(test)]
+mod final_tests {
+    use super::*;
+
+    fn pending(t: &mut Transcript, ids: &[&str]) {
+        t.pending = ids.iter().map(|i| Call { id: (*i).into(), name: "key".into(), arguments: "{}".into() }).collect();
+    }
+
+    #[test]
+    fn final_clean_results_leave_the_task_free_to_end_and_a_failure_does_not() {
+        let mut t = Transcript::default();
+        pending(&mut t, &["a", "b"]);
+        assert!(t.tool_results("a".into(), json!({"status":"executed"})).unwrap().is_none());
+        assert!(t.tool_results("b".into(), json!({"status":"verified","verdict":"ok"})).unwrap().is_some());
+        assert!(!t.failed);
+        // Planted: one failed action means Claude must look again.
+        let mut bad = Transcript::default();
+        pending(&mut bad, &["a", "b"]);
+        bad.tool_results("a".into(), json!({"status":"failed","reason":"no window"})).unwrap();
+        bad.tool_results("b".into(), json!({"status":"executed"})).unwrap();
+        assert!(bad.failed);
+        let mut unsure = Transcript::default();
+        pending(&mut unsure, &["a"]);
+        unsure.tool_results("a".into(), json!({"status":"verified","verdict":{"Uncertain":{"reason":"page not loaded"}}})).unwrap();
+        assert!(unsure.failed, "an uncertain verification goes back to Claude");
+    }
+
+    #[test]
+    fn final_is_read_from_the_reply_only_when_claude_wrote_it() {
+        assert!(cli::parse_reply(r#"{"calls":[{"name":"stop","args":{}}],"say":"ok","final":true}"#).finish);
+        assert!(!cli::parse_reply(r#"{"calls":[{"name":"stop","args":{}}],"say":"ok"}"#).finish);
+        assert!(!cli::parse_reply("just words").finish);
+    }
+}
+
+#[cfg(test)]
+mod unchanged_frame_tests {
+    #[test]
+    fn unchanged_frame_note_says_nothing_was_sent_again() {
+        assert!(super::UNCHANGED_NOTE.contains("not sent again"));
     }
 }

@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 mod driver;
 pub mod fake;
+pub mod stream;
 mod geometry;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
@@ -50,6 +51,10 @@ pub trait DesktopBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>>;
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
+    /// The window in front right now, without taking a screenshot. None when a backend cannot say.
+    fn foreground(&self) -> BoxFuture<'_, Result<Option<WindowInfo>, DesktopError>> {
+        Box::pin(async { Ok(None) })
+    }
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>>;
     fn capabilities(&self) -> Capabilities;
     /// Name of the capture helper, when one is used, for diagnostics.
