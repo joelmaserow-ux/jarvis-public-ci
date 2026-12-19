@@ -9,7 +9,7 @@ const JUNK: &[&str] = &["", "you", "thank you", "thanks for watching", "bye", "u
 
 static DISMISS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"\bdismiss(ed)?\W+(j[ae]r\W*v[aeiu]s|jarvis|jervis|travis|charvis)\b",
+        r"\bdismiss(ed)?\W+(j[ae]r?\W*v[aeiu]'?s|jarvis|jervis|travis|charvis)\b",
         r"\b(you\W*re|you are|your)\W+dismissed\b",
     ]
     .iter()
@@ -18,7 +18,15 @@ static DISMISS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 static STOP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(stop|cancel|stop stop|stop it|stop now|abort|halt)\W*$").unwrap());
+    // Jarvis 1.5.1 (Suite K5, Joel 19 Dec 2026 "change your mind during a message"): "actually, don't do that",
+    // "never mind", "forget it" stop the running task locally in well under a second instead of a Claude round trip.
+    // "undo that" is NOT here: it removes the last drawing (K7).
+    LazyLock::new(|| Regex::new(r"^(?:(?:actually|no|wait|oh|jarvis|please|ok|okay)\W+)*(?:stop|cancel|stop stop|stop it|stop now|abort|halt|stop that|cancel that|(?:don'?t|do not) do (?:that|it|this)|never ?mind|forget (?:it|that|about it))(?:\W+(?:please|jarvis|then))*\W*$").unwrap());
+
+// Jarvis 1.5.1 (Suite K6, Joel 19 Dec 2026: Resume did nothing and he had to say the task again): a bare spoken
+// "pause" holds the running task on the laptop at once, and "resume" carries the SAME task on.
+static PAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:(?:jarvis|ok|okay|please)\W+)*(?:pause|pause it|pause that|hold on|hold it|pause for a sec(?:ond)?)(?:\W+(?:please|jarvis))*\W*$").unwrap());
+static RESUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:(?:jarvis|ok|okay|please)\W+)*(?:resume|resume it|carry on|continue|keep going|go on|unpause)(?:\W+(?:please|jarvis))*\W*$").unwrap());
 
 /// Lowercase letters, apostrophes and single spaces only.
 pub fn norm(text: &str) -> String {
@@ -60,13 +68,49 @@ pub fn clean_transcript(raw: &str) -> String {
         }
     }
     // An unterminated bracket swallowed the rest of the line: treat that as no speech.
-    collapse_repeats(&out.split_whitespace().collect::<Vec<_>>().join(" "))
+    fix_app_names(&collapse_repeats(&out.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// FIX-CLASS app-name-misheard (7b5c0, 19 Dec 2026; FOUNDER-RULE Joel 19 Dec 2026: "misheard Chrome as crime"): the speech
+/// model writes app names as common words (Chrome as crime). Where the word sits like an app name (after open, launch,
+/// switch to, in, on; or before browser, window, tab) it is put right. OWNER: voice/phrase.rs fix_app_names
+/// TEST: cargo test --lib app_names
+pub fn fix_app_names(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let verbs = r"(?i)(?P<pre>\b(?:open|opened|launch|start|run|use|using|switch to|go to|close)\s+(?:the\s+)?)";
+        let mk = |words: &str, to: &'static str| (Regex::new(&format!(r"{verbs}(?:{words})\b")).unwrap(), to);
+        vec![
+            mk("crime|crom|krome|chrom|crumb", "Chrome"),
+            mk("ex cell", "Excel"),
+            mk("out look", "Outlook"),
+            mk("what's app|whats app", "WhatsApp"),
+            mk("note pad", "Notepad"),
+        ]
+    });
+    static AFTER: OnceLock<Regex> = OnceLock::new();
+    let after = AFTER.get_or_init(|| Regex::new(r"(?i)\b(?:crime|krome)\s+(?P<next>browser|window|windows|tab|tabs)\b").unwrap());
+    let mut out = text.to_owned();
+    for (re, to) in rules {
+        out = re.replace_all(&out, |c: &regex::Captures| format!("{}{}", &c["pre"], to)).into_owned();
+    }
+    after.replace_all(&out, "Chrome $next").into_owned()
 }
 
 /// Jarvis 1.3.0: the small fast model sometimes writes a short sentence twice ("Close three tabs. Close three
 /// tabs.", real-voice CI suite B). A sentence repeated straight after itself is said once.
 pub fn collapse_repeats(text: &str) -> String {
+    let looped = collapse_loops(text);
+    let text = looped.as_str();
     let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    // 1.5.1 (Suite K10): "Switch to Chrome. Switch Switch to Chrome." is the same sentence with a stutter.
+    let key_once = |s: &str| {
+        let mut words: Vec<String> = s.split_whitespace().map(|w| key(w)).filter(|w| !w.is_empty()).collect();
+        words.dedup();
+        words.concat()
+    };
     let mut out: Vec<&str> = Vec::new();
     let mut start = 0;
     let bytes: Vec<(usize, char)> = text.char_indices().collect();
@@ -84,7 +128,7 @@ pub fn collapse_repeats(text: &str) -> String {
     let count = out.len();
     let mut kept: Vec<&str> = Vec::new();
     for (i, sentence) in out.into_iter().enumerate() {
-        if kept.last().is_some_and(|last| !key(last).is_empty() && key(last) == key(sentence)) {
+        if kept.last().is_some_and(|last| !key(last).is_empty() && (key(last) == key(sentence) || key_once(last) == key_once(sentence))) {
             continue;
         }
         // Jarvis 1.4.0 (CI suite B: "Open Claude Duet. Open Claude"): the fast model starting the same sentence
@@ -98,6 +142,51 @@ pub fn collapse_repeats(text: &str) -> String {
         kept.push(sentence);
     }
     kept.join(" ")
+}
+
+/// Jarvis 1.5.1 (Suite K10, K4): whisper sometimes loops a phrase with no full stop between the copies ("Open
+/// Chrome Open Chrome Open Chrome ..." for one "Open Chrome."). A run of two to eight words repeated straight after
+/// itself is kept once. Single repeated words ("Go go go") stay as said.
+fn collapse_loops(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let k = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let keys: Vec<String> = words.iter().map(|w| k(w)).collect();
+    let mut keep: Vec<usize> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let mut skipped = false;
+        for n in (2..=8).rev() {
+            if keep.len() >= n && i + n <= words.len() {
+                let prev: Vec<&String> = keep[keep.len() - n..].iter().map(|&j| &keys[j]).collect();
+                if prev.iter().all(|p| !p.is_empty()) && prev.iter().zip(&keys[i..i + n]).all(|(a, b)| *a == b) {
+                    i += n;
+                    skipped = true;
+                    break;
+                }
+            }
+        }
+        if !skipped {
+            keep.push(i);
+            i += 1;
+        }
+    }
+    // A loop cut off at the end ("... Open Chrome Open C") goes too when it starts the phrase just kept.
+    keep.iter().map(|&j| words[j]).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::collapse_repeats;
+    #[test]
+    fn a_looping_phrase_is_kept_once() {
+        assert_eq!(collapse_repeats("Open Chrome Open Chrome Open Chrome Open Chrome Open Chrome"), "Open Chrome");
+        assert_eq!(collapse_repeats("Switch to Chrome. Switch Switch to Chrome."), "Switch to Chrome.");
+        assert_eq!(collapse_repeats("Open Instagram, actually no. Open Instagram, open Instagram, open Instagram,"), "Open Instagram, actually no.");
+        // planted: real speech stays
+        assert_eq!(collapse_repeats("Go go go to Mr. Beast on Instagram."), "Go go go to Mr. Beast on Instagram.");
+        assert_eq!(collapse_repeats("Find a chocolate cake recipe and a cookie recipe."), "Find a chocolate cake recipe and a cookie recipe.");
+        assert_eq!(collapse_repeats("Close tab, close tab"), "Close tab,");
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +213,10 @@ pub enum Utterance {
     /// "dismiss Jarvis" or "you are dismissed": stop listening.
     Dismiss,
     Stop,
+    /// 1.5.1 (Suite K6): "pause": hold the running task, keep it.
+    Pause,
+    /// 1.5.1 (Suite K6): "resume", "carry on": continue the held task.
+    Resume,
     Command(String),
 }
 
@@ -135,6 +228,10 @@ pub fn classify(text: &str) -> Utterance {
         Utterance::Dismiss
     } else if is_stop(&cleaned) {
         Utterance::Stop
+    } else if PAUSE.is_match(&norm(&cleaned)) {
+        Utterance::Pause
+    } else if RESUME.is_match(&norm(&cleaned)) {
+        Utterance::Resume
     } else {
         Utterance::Command(cleaned)
     }
@@ -161,7 +258,8 @@ const STARTERS: &[&str] = &[
 /// Words people use to start a sentence that carry no meaning of their own.
 const LEAD_FILLER: &[&str] = &["hey", "ok", "okay", "so", "well", "um", "uh", "and", "then", "now", "just", "oh", "alright"];
 
-const NAME_VARIANTS: &[&str] = &["jarvis", "jervis", "travis", "charvis", "jarvas", "jarvus"];
+// Jarvis 1.5.1: "javi's"/"javis" is how tiny.en hears an Australian "Jarvis" (au-clips eval 19 Dec 2026).
+pub const NAME_VARIANTS: &[&str] = &["jarvis", "jervis", "travis", "charvis", "jarvas", "jarvus", "javi's", "javis", "jarvi's"];
 
 /// Is this speech meant for the assistant? A local, free check run before Claude. It is deliberately
 /// generous: it only says no to plain talk between people (a statement about someone else, a one or two
@@ -207,6 +305,18 @@ pub fn addressed(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_names_misheard_as_common_words_are_put_right() {
+        use super::fix_app_names as f;
+        assert_eq!(f("Open crime and go to instagram.com/mrbeast"), "Open Chrome and go to instagram.com/mrbeast");
+        assert_eq!(f("open the crime browser"), "open the Chrome browser");
+        assert_eq!(f("Switch to ex cell, then open out look."), "Switch to Excel, then open Outlook.");
+        // Planted: a real sentence about crime is left alone.
+        assert_eq!(f("Search for crime statistics in Sydney"), "Search for crime statistics in Sydney");
+        assert_eq!(f("Open Chrome"), "Open Chrome");
+        assert_eq!(f("Write a note about crime and punishment"), "Write a note about crime and punishment");
+    }
+
     use super::*;
 
     #[test]
@@ -307,6 +417,34 @@ mod tests {
             "I said open WhatsApp",
         ] {
             assert!(addressed(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn australian_mishearings_of_the_name_still_count() {
+        // Jarvis 1.5.1 item 9: tiny.en hears an Australian "Jarvis" as "Javi's" (au-clips eval 19 Dec 2026).
+        assert!(addressed("Javi's, scroll down"));
+        assert!(addressed("javis what time is it"));
+        assert!(is_dismiss("dismiss Javi's"));
+        assert!(is_dismiss("Dismiss Jarvis"));
+    }
+
+    #[test]
+    fn changing_your_mind_stops_at_once() {
+        for line in ["Actually, don't do that.", "actually dont do that", "No, don't do that", "Never mind.", "forget it", "Stop.", "wait, cancel that"] {
+            assert!(is_stop(line), "{line}");
+        }
+        for line in ["undo that", "don't do that again tomorrow, open YouTube", "open YouTube", "stop the music on Spotify"] {
+            assert!(!is_stop(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn spoken_pause_and_resume_are_instant() {
+        for l in ["Pause.", "pause please", "Jarvis, hold on."] { assert_eq!(classify(l), Utterance::Pause, "{l}"); }
+        for l in ["Resume.", "carry on", "Keep going, Jarvis."] { assert_eq!(classify(l), Utterance::Resume, "{l}"); }
+        for l in ["pause the video", "continue the email to Alan", "resume my playlist"] {
+            assert!(matches!(classify(l), Utterance::Command(_)), "{l}");
         }
     }
 }

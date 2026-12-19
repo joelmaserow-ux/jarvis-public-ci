@@ -8,12 +8,16 @@ use crate::settings::{ActionSpeed, ModelSpeed, SHORTCUTS, SPEEDS, Settings, Shor
 pub enum MenuItem {
     ToggleListen,
     Settings,
+    FollowMe,
+    SendTest,
     Quit,
 }
 
-pub const ITEMS: [(MenuItem, &str); 3] = [
+pub const ITEMS: [(MenuItem, &str); 5] = [
     (MenuItem::ToggleListen, "Listen / pause listening"),
     (MenuItem::Settings, "Settings and log..."),
+    (MenuItem::FollowMe, "Follow me"),
+    (MenuItem::SendTest, "Send last test to Alan"),
     (MenuItem::Quit, "Quit"),
 ];
 
@@ -162,7 +166,7 @@ pub fn contains(r: Rect, x: i32, y: i32) -> bool {
 }
 
 /// Where the settings window opens: centred on the display.
-pub const SETTINGS_SIZE: (u32, u32) = (520, 650);
+pub const SETTINGS_SIZE: (u32, u32) = (520, 712);
 
 pub fn settings_bounds(display: Rect) -> Rect {
     // The size is fixed (the picture is drawn at exactly this size); only the position adapts.
@@ -183,6 +187,8 @@ pub enum SettingsHit {
     Shortcut(Shortcut),
     Speed(ActionSpeed),
     Model(ModelSpeed),
+    /// Follow me: true is On, false is Off.
+    FollowMe(bool),
     /// The standing instructions box: click, then type.
     Instructions,
 }
@@ -201,8 +207,9 @@ pub const SECTION_SPEED_Y: i32 = 118;
 pub const SECTION_MODEL_Y: i32 = 182;
 pub const SECTION_INSTRUCTIONS_Y: i32 = 246;
 pub const CHIP_HEIGHT: u32 = 30;
-pub const NOTE_Y: i32 = 362;
-pub const INFO_Y: i32 = 408;
+pub const SECTION_FOLLOW_Y: i32 = 362;
+pub const NOTE_Y: i32 = 424;
+pub const INFO_Y: i32 = 470;
 
 fn chips(y: i32, n: usize) -> Vec<Rect> {
     let gap = 8;
@@ -227,6 +234,9 @@ pub fn settings_controls() -> Vec<(SettingsHit, Rect)> {
         out.push((SettingsHit::Model(*m), r));
     }
     out.push((SettingsHit::Instructions, instructions_box()));
+    for (on, r) in [true, false].iter().zip(chips(SECTION_FOLLOW_Y + 24, 2)) {
+        out.push((SettingsHit::FollowMe(*on), r));
+    }
     let (close, toggle) = settings_buttons();
     out.push((SettingsHit::Close, close));
     out.push((SettingsHit::ToggleListen, toggle));
@@ -489,7 +499,7 @@ mod tests {
     #[test]
     fn every_settings_control_is_inside_the_window_clear_of_the_others_and_hit_by_its_own_point() {
         let all = settings_controls();
-        assert_eq!(all.len(), 4 + 3 + 2 + 1 + 2);
+        assert_eq!(all.len(), 4 + 3 + 2 + 1 + 2 + 2);
         for (i, (hit, r)) in all.iter().enumerate() {
             assert!(r.x >= 0 && r.y >= 0 && r.x + r.width as i32 <= SETTINGS_SIZE.0 as i32 && r.y + r.height as i32 <= SETTINGS_SIZE.1 as i32, "{hit:?}");
             assert_eq!(settings_hit(r.x + 2, r.y + 2), Some(*hit));

@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod browser;
 pub mod commands;
 pub mod control;
 pub mod desktop;
