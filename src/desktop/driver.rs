@@ -378,6 +378,15 @@ impl<D: Driver> DesktopBackend for D {
         self.input_events()
     }
 
+    fn foreground(&self) -> BoxFuture<'_, Result<Option<WindowInfo>, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || driver.active_window())
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
         Box::pin(async move {
             std::mem::take(&mut *self.core().interrupt.lock().unwrap()).cancel();
