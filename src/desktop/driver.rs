@@ -32,6 +32,11 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
         None
     }
     fn record(&self, _primitive: Primitive) {}
+    /// Jarvis 1.5.8: where the always-on capture ring gets frames. `None` (the default) means this driver has no ring and
+    /// every look captures inline, exactly as in 1.5.7.
+    fn ring_sources(&self) -> Option<Vec<ring::Candidate>> {
+        None
+    }
     /// How long physical steps take. Only the real Windows driver follows the person's action speed;
     /// fakes run flat out.
     fn pace(&self) -> crate::settings::Pace {
@@ -64,6 +69,15 @@ pub(super) struct DesktopCore {
     interrupt: Mutex<CancellationToken>,
     held: Mutex<Vec<Held>>,
     scroll: AtomicI32,
+    /// 1.5.8: the capture ring, started by the first look that finds it usable.
+    ring: Arc<ring::Ring>,
+    ring_started: std::sync::atomic::AtomicBool,
+    /// True once the ring thread was started: only then does a look wait for a ring frame.
+    ring_live: std::sync::atomic::AtomicBool,
+    /// End of the last action: a look never uses a frame captured before it.
+    acted: Mutex<Option<std::time::Instant>>,
+    /// Tests turn the ring on for one desktop without the process-wide switch.
+    ring_forced: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +98,19 @@ impl Held {
 impl DesktopCore {
     pub(super) fn wheel(&self, delta: i32) {
         self.scroll.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub(super) fn ring(&self) -> &Arc<ring::Ring> {
+        &self.ring
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_ring(&self) {
+        self.ring_forced.store(true, Ordering::Relaxed);
+    }
+
+    fn acted(&self) -> Option<std::time::Instant> {
+        *self.acted.lock().unwrap()
     }
 
     pub(super) fn observations(&self) -> Vec<Observation> {
@@ -130,8 +157,10 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let frame = driver.capture(bounds)?;
-    let captured_at = Instant::now();
+    let (frame, captured_at) = match ring_frame(driver, bounds) {
+        Some(slot) => (slot.frame.clone(), Instant::from_std(slot.at)),
+        None => (Arc::new(driver.capture(bounds)?), Instant::now()),
+    };
     let active_window = driver.active_window()?;
     if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));
@@ -144,16 +173,16 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
             scroll: driver.core().scroll.swap(0, Ordering::Relaxed),
         })
     });
-    let frame = if frame.width() > w || frame.height() > h {
+    let frame: Arc<RgbaImage> = if frame.width() > w || frame.height() > h {
         let scale =
             (f64::from(w) / f64::from(frame.width())).min(f64::from(h) / f64::from(frame.height()));
         let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
-        image::imageops::resize(
-            &frame,
+        Arc::new(image::imageops::resize(
+            &*frame,
             scaled(frame.width()),
             scaled(frame.height()),
             image::imageops::FilterType::Triangle,
-        )
+        ))
     } else {
         frame
     };
@@ -163,7 +192,7 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
         observation_id: core.sequence.fetch_add(1, Ordering::Relaxed) + 1,
         captured_at,
         bounds,
-        frame: Arc::new(frame),
+        frame,
         monitors,
         active_window,
         pointer,
@@ -174,6 +203,76 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
     }
     history.push_back(obs.clone());
     Ok(obs)
+}
+
+/// 1.5.8: a "now" frame from the capture ring, or None (no ring, ring not delivering, frame too old or from before the
+/// last action) and the caller captures inline. The first look starts the ring thread; every look tells it which region
+/// to grab and keeps it at full speed for a while.
+fn ring_frame(driver: &impl Driver, bounds: Rect) -> Option<Arc<ring::Slot>> {
+    let core = driver.core();
+    let forced = core.ring_forced.load(Ordering::Relaxed);
+    if !forced && !stream::ring_enabled() {
+        return None;
+    }
+    if !core.ring_started.swap(true, Ordering::AcqRel) {
+        // A driver without sources leaves the ring empty, and every look below falls back to its own capture.
+        if let Some(sources) = driver.ring_sources()
+            && ring::spawn(&core.ring, sources).is_ok()
+        {
+            core.ring_live.store(true, Ordering::Release);
+        }
+    }
+    if !core.ring_live.load(Ordering::Acquire) && !forced {
+        return None;
+    }
+    core.ring.want(bounds);
+    core.ring.touch();
+    // About three frames at 30 FPS covers the thread's first grab and a frame that landed just before the action ended.
+    core.ring.fresh_blocking(bounds, stream::RING_MAX_AGE, core.acted(), Duration::from_millis(100))
+}
+
+/// 1.5.8: after an action, read the ring until the screen has settled (3 equal frames in a row, or the 300 ms window),
+/// then look. Ok(None) when the ring is not delivering: the caller probes with its own looks.
+fn observe_settled(driver: &impl Driver, request: CaptureRequest) -> Result<Option<Observation>, DesktopError> {
+    let core = driver.core();
+    let forced = core.ring_forced.load(Ordering::Relaxed);
+    if !forced && !stream::ring_enabled() {
+        return Ok(None);
+    }
+    let monitors = driver.monitors()?;
+    let bounds = CoordinateMapper::new(monitors)?.bounds(request.monitor_id.as_deref())?;
+    // Make sure the thread runs and is pointed at this region (this also takes the first frame).
+    if ring_frame(driver, bounds).is_none() && !core.ring_live.load(Ordering::Acquire) && !core.ring_forced.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let since = core.acted();
+    let end = std::time::Instant::now() + stream::RING_SETTLE_WINDOW;
+    let mut settler = stream::Settler::needing(stream::RING_SETTLE_EQUAL);
+    let mut seen = 0u64;
+    let mut settled = false;
+    loop {
+        if let Some(slot) = core.ring.latest()
+            && slot.id != seen
+            && slot.bounds == bounds
+            && since.is_none_or(|s| slot.at >= s)
+        {
+            // Frames from before the action ended do not count toward settling.
+            seen = slot.id;
+            if settler.push(slot.thumb.sig) {
+                settled = true;
+                break;
+            }
+        }
+        if std::time::Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    if seen == 0 {
+        return Ok(None); // the ring delivered nothing new: the caller probes with its own looks
+    }
+    crate::testhook::log_always("ring_settle", format!("settled={settled}"));
+    observe(driver, request).map(Some)
 }
 
 /// Drop runs on task abort too, including while a drag is asleep between samples.
@@ -342,6 +441,18 @@ impl<D: Driver> DesktopBackend for D {
         })
     }
 
+    fn observe_settled(
+        &self,
+        request: CaptureRequest,
+    ) -> BoxFuture<'_, Result<Option<Observation>, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || observe_settled(&driver, request))
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
     fn apply(
         &self,
         observation_id: u64,
@@ -361,6 +472,7 @@ impl<D: Driver> DesktopBackend for D {
             };
             let result = action.run(observation_id, &primitive).await;
             action.armed = false;
+            *core.acted.lock().unwrap() = Some(std::time::Instant::now());
             if let Err(e) = result {
                 core.release(self)?;
                 return Err(e);
@@ -378,6 +490,15 @@ impl<D: Driver> DesktopBackend for D {
         self.input_events()
     }
 
+    fn foreground(&self) -> BoxFuture<'_, Result<Option<WindowInfo>, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || driver.active_window())
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
         Box::pin(async move {
             std::mem::take(&mut *self.core().interrupt.lock().unwrap()).cancel();
@@ -391,5 +512,99 @@ impl<D: Driver> DesktopBackend for D {
 
     fn capture_backend(&self) -> Option<&'static str> {
         Driver::capture_backend(self)
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    const FULL: Rect = Rect { x: 0, y: 0, width: 1280, height: 720 };
+
+    // Small display for the settle tests: debug builds make a 1280x720 thumbnail slow enough to blur a 300 ms window.
+    const SW: u32 = 256;
+    const SH: u32 = 144;
+    const SMALL: Rect = Rect { x: 0, y: 0, width: SW, height: SH };
+
+    fn small() -> FakeDesktop {
+        FakeDesktop::with_monitors(vec![MonitorInfo { id: "s".into(), bounds: SMALL, scale_factor: 1.0, primary: true }]).unwrap()
+    }
+
+    fn frame() -> RgbaImage {
+        RgbaImage::new(1280, 720)
+    }
+
+    #[tokio::test]
+    async fn a_look_takes_the_ring_frame_instead_of_capturing() {
+        let desktop = FakeDesktop::new();
+        desktop.core().force_ring();
+        let slot = desktop.core().ring().publish(FULL, frame(), "t");
+        let obs = desktop.observe(Default::default()).await.unwrap();
+        assert!(Arc::ptr_eq(&obs.frame, &slot.frame), "the look used the ring's frame, not a new capture");
+    }
+
+    #[tokio::test]
+    async fn without_the_ring_a_look_captures_and_settle_defers_to_the_caller() {
+        let desktop = FakeDesktop::new();
+        assert!(desktop.observe_settled(Default::default()).await.unwrap().is_none());
+        desktop.core().ring().publish(FULL, frame(), "t");
+        let a = desktop.observe(Default::default()).await.unwrap();
+        let b = desktop.observe(Default::default()).await.unwrap();
+        assert!(!Arc::ptr_eq(&a.frame, &b.frame), "ring off: each look is its own capture");
+    }
+
+    #[tokio::test]
+    async fn a_frame_from_before_the_last_action_is_never_a_look() {
+        let desktop = FakeDesktop::new();
+        let first = desktop.observe(Default::default()).await.unwrap();
+        desktop.core().force_ring();
+        let old = desktop.core().ring().publish(FULL, frame(), "t");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let point = NormPoint { x: 0.5, y: 0.5 };
+        desktop.apply(first.observation_id, Primitive::Move { point }, Default::default()).await.unwrap();
+        let obs = desktop.observe(Default::default()).await.unwrap();
+        assert!(!Arc::ptr_eq(&obs.frame, &old.frame), "the look after an action captured fresh");
+    }
+
+    #[tokio::test]
+    async fn settle_reads_three_equal_ring_frames_and_returns_early() {
+        let desktop = small();
+        desktop.core().force_ring();
+        let ring = desktop.core().ring().clone();
+        let feeder = std::thread::spawn({
+            let ring = ring.clone();
+            move || {
+                for i in 0..60u32 {
+                    // two different frames, then the same one over and over: settles at the third equal frame
+                    let shade = if i < 2 { 40 + i as u8 * 50 } else { 200 };
+                    ring.publish(SMALL, RgbaImage::from_pixel(SW, SH, image::Rgba([shade, shade, shade, 255])), "t");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let obs = desktop.observe_settled(Default::default()).await.unwrap().expect("settled look");
+        assert!(started.elapsed() < stream::RING_SETTLE_WINDOW, "settled before the window ended: {:?}", started.elapsed());
+        assert_eq!(obs.frame.get_pixel(0, 0).0[0], 200);
+        feeder.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_gives_up_at_the_window_when_the_screen_keeps_changing() {
+        let desktop = small();
+        desktop.core().force_ring();
+        let ring = desktop.core().ring().clone();
+        let feeder = std::thread::spawn(move || {
+            for i in 0..100u32 {
+                let shade = (i * 37 % 250) as u8;
+                ring.publish(SMALL, RgbaImage::from_pixel(SW, SH, image::Rgba([shade, shade, shade, 255])), "t");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let started = std::time::Instant::now();
+        let obs = desktop.observe_settled(Default::default()).await.unwrap();
+        assert!(obs.is_some());
+        assert!(started.elapsed() >= stream::RING_SETTLE_WINDOW);
+        feeder.join().unwrap();
     }
 }

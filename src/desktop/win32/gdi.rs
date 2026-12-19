@@ -174,15 +174,22 @@ impl Dib {
 
     pub(super) fn capture(bounds: Rect) -> io::Result<RgbaImage> {
         let _pixels = PhysicalPixels::enter()?;
-        let dib = Self::new(bounds.width, bounds.height)?;
+        Self::new(bounds.width, bounds.height)?.grab(bounds)
+    }
+
+    /// BitBlt the screen region into this DIB and copy it out as RGBA. The DIB must have been made for `bounds`' size.
+    pub(super) fn grab(&self, bounds: Rect) -> io::Result<RgbaImage> {
+        if self.len != bounds.width as usize * bounds.height as usize * 4 {
+            return Err(io::Error::other("DIB dimensions do not match the region"));
+        }
         let mut data = unsafe {
             if BitBlt(
-                dib.dc,
+                self.dc,
                 0,
                 0,
                 bounds.width as i32,
                 bounds.height as i32,
-                dib.screen,
+                self.screen,
                 bounds.x,
                 bounds.y,
                 SRCCOPY | CAPTUREBLT,
@@ -192,7 +199,7 @@ impl Dib {
                 return Err(io::Error::last_os_error());
             }
             // GdiFlush guarantees the blit is complete before CPU access.
-            std::slice::from_raw_parts(dib.bits, dib.len).to_vec()
+            std::slice::from_raw_parts(self.bits, self.len).to_vec()
         };
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
@@ -200,6 +207,33 @@ impl Dib {
         }
         RgbaImage::from_raw(bounds.width, bounds.height, data)
             .ok_or_else(|| io::Error::other("Invalid DIB dimensions"))
+    }
+}
+
+/// The ring's BitBlt source (1.5.8): one DIB reused for every grab while the region keeps its size, instead of a new
+/// DIB, DC and screen DC per capture. Lives on the capture thread only.
+pub(crate) struct DibSource {
+    dib: Option<(Dib, (u32, u32))>,
+}
+
+impl DibSource {
+    pub(crate) fn new() -> Self {
+        Self { dib: None }
+    }
+}
+
+impl crate::desktop::ring::FrameSource for DibSource {
+    fn name(&self) -> &'static str {
+        "bitblt"
+    }
+
+    fn grab(&mut self, bounds: Rect) -> io::Result<RgbaImage> {
+        let _pixels = PhysicalPixels::enter()?;
+        let size = (bounds.width, bounds.height);
+        if self.dib.as_ref().is_none_or(|(_, s)| *s != size) {
+            self.dib = Some((Dib::new(size.0, size.1)?, size));
+        }
+        self.dib.as_ref().unwrap().0.grab(bounds)
     }
 }
 

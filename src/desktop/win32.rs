@@ -213,6 +213,23 @@ impl Driver for Win32Desktop {
         Dib::capture(bounds).map_err(backend)
     }
 
+    /// 1.5.8: the always-on ring runs only when the overlay can be kept out of captures (`probe_exclusion`), because a ring
+    /// frame is taken while the pill is showing. Without that, every look hides the overlay and captures inline as before.
+    fn ring_sources(&self) -> Option<Vec<ring::Candidate>> {
+        static EXCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*EXCLUSION.get_or_init(probe_exclusion) {
+            return None;
+        }
+        Some(vec![
+            ring::wgc_not_built(),
+            ring::dxgi_not_built(),
+            ring::Candidate {
+                name: "bitblt",
+                open: Box::new(|| Ok(Box::new(gdi::DibSource::new()) as Box<dyn ring::FrameSource>)),
+            },
+        ])
+    }
+
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
         let _pixels = PhysicalPixels::enter().map_err(backend)?;
         unsafe {

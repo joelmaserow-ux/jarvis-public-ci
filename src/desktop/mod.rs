@@ -11,6 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 mod driver;
 pub mod fake;
+pub mod ring;
+pub mod stream;
 mod geometry;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
@@ -40,6 +42,12 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
 pub trait DesktopBackend: Send + Sync {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
+    /// Jarvis 1.5.8: look after an action by reading the always-on capture ring until the screen settles. Ok(None) means
+    /// this backend has no ring (or it is not delivering) and the caller takes its own looks.
+    fn observe_settled(&self, _request: CaptureRequest) -> BoxFuture<'_, Result<Option<Observation>, DesktopError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Resolve points against the named observation. Reject stale geometry and
     /// release held inputs on cancellation or failure.
     fn apply(
@@ -50,6 +58,10 @@ pub trait DesktopBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>>;
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
+    /// The window in front right now, without taking a screenshot. None when a backend cannot say.
+    fn foreground(&self) -> BoxFuture<'_, Result<Option<WindowInfo>, DesktopError>> {
+        Box::pin(async { Ok(None) })
+    }
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>>;
     fn capabilities(&self) -> Capabilities;
     /// Name of the capture helper, when one is used, for diagnostics.
