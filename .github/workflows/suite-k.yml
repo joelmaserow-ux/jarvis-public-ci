@@ -21,6 +21,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { shared-key: release-o2 }
+      # 1.5.4: speech on the laptop's graphics chip (whisper-rs "vulkan" feature) needs the Vulkan SDK to build (same install as llama.cpp CI)
+      - name: Install Vulkan SDK
+        run: |
+          $v = '1.4.313.2'
+          curl.exe -sSL -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install | Out-Null
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$v"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$v\Bin"
       - run: cargo build --release
       - name: Fetch the speech model (never committed)
         run: |
@@ -35,6 +43,11 @@ jobs:
           Copy-Item target\release\jarvis.exe dist\Jarvis\jarvis.exe
           Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE dist\Jarvis\
           Copy-Item -Recurse THIRD_PARTY_LICENSES dist\Jarvis\THIRD_PARTY_LICENSES
+          # 1.5.4: ship the Vulkan loader (Apache-2.0) so jarvis.exe starts on a PC with no graphics driver (speech then runs on the CPU)
+          $dll = @("$env:VULKAN_SDK\Bin\vulkan-1.dll", "C:\Windows\System32\vulkan-1.dll") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $dll) { throw "vulkan-1.dll not found" }
+          Copy-Item $dll dist\Jarvis\vulkan-1.dll
+          "vulkan-1.dll from $dll"
           Get-ChildItem dist\Jarvis
       - name: Speak test phrases with Windows SAPI and transcribe them with the shipped exe
         run: |
