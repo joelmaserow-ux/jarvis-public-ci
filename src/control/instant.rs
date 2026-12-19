@@ -127,15 +127,30 @@ fn reflex_words(text: &str) -> Option<Vec<String>> {
         .collect();
     loop {
         let before = words.len();
-        for lead in [&["hey"][..], &["ok"], &["okay"], &["jarvis"], &["please"], &["can", "you"], &["could", "you"], &["will", "you"], &["just"]] {
+        for lead in [&["hey"][..], &["ok"], &["okay"], &["jarvis"], &["javi's"], &["javis"], &["please"], &["can", "you"], &["could", "you"], &["will", "you"], &["just"]] {
             if words.len() > lead.len() && words.iter().zip(lead.iter()).all(|(w, l)| w == l) {
                 words.drain(..lead.len());
             }
         }
-        if words.last().is_some_and(|w| w == "please" || w == "jarvis") {
+        if words.last().is_some_and(|w| w == "please" || w == "jarvis" || w == "javi's" || w == "javis") {
             words.pop();
         }
         if words.len() == before {
+            break;
+        }
+    }
+    // Jarvis 1.5.1 speed (Joel 19 Dec 2026: "find any ways to speed this up"; Suite K12 sent "Open a new tab and go
+    // to Wikipedia.org" to Claude, 3-4 s): open_url always opens its own new tab, so "open a new tab and ..." and
+    // "... in a new tab" add nothing and the rest is still a one-step reflex.
+    for lead in [&["open", "a", "new", "tab", "and"][..], &["open", "new", "tab", "and"], &["new", "tab", "and"], &["open", "a", "new", "tab", "then"], &["in", "a", "new", "tab"], &["in", "new", "tab"]] {
+        if words.len() > lead.len() && words.iter().zip(lead.iter()).all(|(w, l)| w == l) {
+            words.drain(..lead.len());
+            break;
+        }
+    }
+    for tail in [&["in", "a", "new", "tab"][..], &["in", "new", "tab"], &["on", "a", "new", "tab"]] {
+        if words.len() > tail.len() + 1 && words[words.len() - tail.len()..].iter().zip(tail.iter()).all(|(w, l)| w == l) {
+            words.truncate(words.len() - tail.len());
             break;
         }
     }
@@ -144,6 +159,31 @@ fn reflex_words(text: &str) -> Option<Vec<String>> {
         return None;
     }
     (!words.is_empty()).then_some(words)
+}
+
+/// "wikipedia.org", "www.abc.net.au", "wikipedia dot org" -> https link; None for anything that is not plainly a
+/// web address (file names like report.pdf, more than one word that is not "dot").
+fn spoken_domain(words: &[String]) -> Option<String> {
+    const TLDS: [&str; 18] = ["com", "org", "net", "au", "io", "ai", "co", "edu", "gov", "uk", "nz", "app", "dev", "tv", "me", "info", "us", "ca"];
+    let mut host = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i % 2 == 1 {
+            if w != "dot" {
+                return None;
+            }
+            host.push('.');
+        } else {
+            host.push_str(w);
+        }
+    }
+    if words.len() % 2 == 0 || !host.contains('.') || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return None;
+    }
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return None;
+    }
+    let tld = host.rsplit('.').next()?;
+    TLDS.contains(&tld).then(|| format!("https://{host}/"))
 }
 
 fn query(words: &[String]) -> String {
@@ -211,6 +251,12 @@ fn site(name: &str) -> Option<(&'static str, Option<fn(&str) -> String>, Option<
         "discord" => ("https://discord.com/app", None, None),
         "calendar" | "google calendar" | "my calendar" => ("https://calendar.google.com/", None, None),
         "google drive" | "drive" | "my drive" => ("https://drive.google.com/", None, None),
+        "wikipedia" => (
+            "https://www.wikipedia.org/",
+            None,
+            Some(|q| format!("https://en.wikipedia.org/w/index.php?search={q}")),
+        ),
+        "github" => ("https://github.com/", None, Some(|q| format!("https://github.com/search?q={q}"))),
         _ => return None,
     })
 }
@@ -261,6 +307,12 @@ pub(super) fn reflex_url(text: &str) -> Option<String> {
     // "open youtube", "go to my calendar"
     if let Some((home, _, _)) = site(&rest.join(" ")) {
         return (kind == "go").then(|| home.to_owned());
+    }
+    // 1.5.1 speed: a web address said aloud ("go to wikipedia.org", "open abc dot net dot au") opens directly.
+    if kind == "go"
+        && let Some(url) = spoken_domain(rest)
+    {
+        return Some(url);
     }
     let (before, _home, profile, search) = split_site(rest)?;
     let target = match before {
@@ -378,6 +430,31 @@ fn is_browser(window: Option<&WindowInfo>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_tab_and_web_addresses_are_reflexes() {
+        // Suite K12 (19 Dec 2026): these went to Claude for 3-4 s; open_url opens its own tab.
+        for (said, url) in [
+            ("Open a new tab and go to Wikipedia.org.", "https://wikipedia.org/"),
+            ("open a new tab and go to wikipedia", "https://www.wikipedia.org/"),
+            ("Jarvis, go to abc dot net dot au", "https://abc.net.au/"),
+            ("open youtube in a new tab", "https://www.youtube.com/"),
+            ("new tab and search wikipedia for chocolate cake", "https://en.wikipedia.org/w/index.php?search=chocolate+cake"),
+            ("visit www.github.com", "https://www.github.com/"),
+        ] {
+            assert_eq!(reflex_url(said).as_deref(), Some(url), "{said}");
+        }
+        for said in [
+            "open report.pdf",
+            "go to file dot txt",
+            "open a new tab and go to wikipedia and search for cake",
+            "open a new tab",
+            "go to the recipe",
+            "open a new tab and scroll down",
+        ] {
+            assert_eq!(reflex_url(said), None, "{said}");
+        }
+    }
 
     #[test]
     fn reflexes_open_direct_links_without_claude() {
@@ -542,9 +619,10 @@ mod tests {
                 })
             );
         }
+        // 1.5.1 speed: a web address said aloud is a reflex now (K12: "go to Wikipedia.org" waited 3-4 s on Claude).
+        assert!(matches!(parse("open example.com"), Some(Update::SemanticAction { ref target, .. }) if target == "https://example.com/"));
         for text in [
             "open ",
-            "open example.com",
             "open https://",
             "open -https://example.com",
             "open ftp://example.com/",
