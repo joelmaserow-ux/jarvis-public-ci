@@ -306,7 +306,7 @@ impl Controller {
                     }
                     // Whisper doubts there was speech: only the name, a Stop, an instant command or the
                     // first seconds after opening make it count.
-                    let said_name = norm(&text).split(' ').any(|w| matches!(w, "jarvis" | "jervis" | "travis" | "charvis"));
+                    let said_name = norm(&text).split(' ').any(|w| super::phrase::NAME_VARIANTS.contains(&w));
                     let sure = said_name
                         || self.opened_at.is_some_and(|o| self.hearing_at.unwrap_or(now).saturating_duration_since(o) <= GRACE)
                         || matches!(classify(&text), Utterance::Stop)

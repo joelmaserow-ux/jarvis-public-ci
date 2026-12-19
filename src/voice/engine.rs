@@ -26,9 +26,17 @@ use super::{
 use crate::audio::AudioBackend;
 
 /// Nudges whisper toward the words the router and the dismiss phrases expect.
-const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. \
-Next tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. \
-Scroll down. Dismiss Jarvis. You are dismissed.";
+/// Jarvis 1.5.1 (item 9, Australian accent): widened with Joel's failed phrases and the 1.5.1 commands; measured on 24
+/// Australian-accent clips (au-clips/asr-eval-19dec): base.en 24/24 exact with this hint vs 23/24 with the old one.
+const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. Next \
+tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. Scroll \
+down. Dismiss Jarvis. You are dismissed. Open Chrome and go to instagram.com. Open Google Chrome and \
+search YouTube. Open Discord, Slack, Teams, Zoom, Gmail, Claude, ChatGPT, Chrome, Firefox, \
+Photoshop, Canva, PowerPoint, OneNote, Calculator, File Explorer, Paint, Instagram, TikTok, \
+Facebook, Messenger, Xero, Google Docs, Google Sheets. Draw a rocket. Animate the rocket. Clear the \
+drawings. Scroll down to the recipe on both tabs. Do you understand the task? Resume. Pause. Follow \
+me on. Follow me off. Actually no, instead. After that, also. Chocolate cake recipe. Cookie recipe. \
+In each tab.";
 
 /// whisper.cpp wants at least one second of audio.
 const MIN_SAMPLES: usize = 17_600;

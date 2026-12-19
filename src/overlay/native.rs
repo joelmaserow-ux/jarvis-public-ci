@@ -387,6 +387,11 @@ struct Hud<S> {
     fx: super::pointerfx::Fxs,
     /// What the drawing layer was last painted from, so an unchanged scene is not repainted.
     drawn: Option<(Vec<OverlayShape>, Rect, Rect, Option<String>, Style)>,
+    /// Jarvis 1.5.0: when each drawing appeared (so a flame flickers and a rocket slides from its own start),
+    /// when the animated frame was last painted, and whether the last one was still moving.
+    born: Vec<std::time::Instant>,
+    last_art: std::time::Instant,
+    art_live: bool,
     /// The saved choices shown in the settings window (read when it opens, written at each click or key).
     cfg: Settings,
     /// A plain sentence shown in the settings window (a refused shortcut, a bad value in the file).
@@ -441,6 +446,9 @@ impl<S: Surfaces> Hud<S> {
             x_shown: None,
             fx: super::pointerfx::Fxs::new(),
             drawn: None,
+            born: Vec::new(),
+            last_art: std::time::Instant::now(),
+            art_live: false,
             cfg: Settings::default(),
             note: None,
             settings_typing: false,
@@ -537,7 +545,7 @@ impl<S: Surfaces> Hud<S> {
             let layout = self.voice_layout(&scene, dock, top_offset, workspace);
             let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
             self.windows.draw(None, &pill, workspace, layout.bounds)?;
-            self.paint_drawings(&scene, workspace, dock)?;
+            self.paint_drawings(&scene, workspace, dock, false)?;
             layout
         } else if workspace == self.workspace
             && self
@@ -602,19 +610,54 @@ impl<S: Surfaces> Hud<S> {
     }
 
     /// Repaint the drawing layer when what it shows has changed.
-    fn paint_drawings(&mut self, scene: &Scene, workspace: Rect, dock: Rect) -> ResultOf<()> {
-        let key = (scene.shapes.clone(), scene.bounds, workspace, self.reply.clone(), self.style);
-        if self.drawn.as_ref() == Some(&key) {
+    fn ages(&mut self, shapes: &[OverlayShape]) -> Vec<f32> {
+        let now = std::time::Instant::now();
+        while self.born.len() < shapes.len() {
+            self.born.push(now);
+        }
+        self.born.truncate(shapes.len());
+        self.born.iter().map(|b| now.duration_since(*b).as_secs_f32()).collect()
+    }
+
+    /// A flame flickers and a rocket slides: repaint the drawing layer about 15 times a second while any
+    /// drawing is still moving, and once more when it stops. Nothing animated, nothing repainted.
+    fn tick_art(&mut self) -> ResultOf<()> {
+        if self.hidden != 0 || self.last_art.elapsed() < std::time::Duration::from_millis(66) {
             return Ok(());
         }
+        let Some(scene) = self.scene.clone() else { return Ok(()) };
+        if !scene.shapes.iter().any(|s| matches!(s, OverlayShape::Art { .. })) {
+            self.art_live = false;
+            return Ok(());
+        }
+        let ages = self.ages(&scene.shapes);
+        let live = scene.shapes.iter().zip(&ages).any(|(s, a)| matches!(s, OverlayShape::Art { parts } if super::art::animating(parts, *a)));
+        if !live && !self.art_live {
+            return Ok(());
+        }
+        self.art_live = live;
+        self.last_art = std::time::Instant::now();
+        let workspace = self.windows.workspace()?;
+        let dock = self.windows.pill_dock()?;
+        self.paint_drawings(&scene, workspace, dock, true)
+    }
+
+    /// Repaint the drawing layer when what it shows has changed.
+    fn paint_drawings(&mut self, scene: &Scene, workspace: Rect, dock: Rect, force: bool) -> ResultOf<()> {
+        let key = (scene.shapes.clone(), scene.bounds, workspace, self.reply.clone(), self.style);
+        if !force && self.drawn.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let ages = self.ages(&scene.shapes);
+        self.art_live = scene.shapes.iter().zip(&ages).any(|(s, a)| matches!(s, OverlayShape::Art { parts } if super::art::animating(parts, *a)));
         self.items = drawing::layout(&scene.shapes, scene.bounds, workspace, dock, self.reply.as_deref(), self.style);
         if self.items.is_empty() {
             self.windows.draw_drawings(None, workspace)?;
         } else {
-            let image = self.renderer.drawings(scene, &self.items, workspace, self.style)?;
+            let image = self.renderer.drawings(scene, &self.items, workspace, self.style, &ages)?;
             self.windows.draw_drawings(Some(&image), workspace)?;
         }
-        if crate::testhook::enabled() {
+        if crate::testhook::enabled() && !force {
             let list = self
                 .items
                 .iter()
@@ -626,6 +669,7 @@ impl<S: Surfaces> Hud<S> {
                         OverlayShape::Label { .. } => "label",
                         OverlayShape::Point { .. } => "point",
                         OverlayShape::Text { .. } => "text",
+                        OverlayShape::Art { .. } => "art",
                     },
                     drawing::ItemKind::Reply => "reply",
                 }, i.bbox.x, i.bbox.y, i.bbox.width, i.bbox.height))
@@ -693,6 +737,9 @@ impl<S: Surfaces> Hud<S> {
                     && n < scene.shapes.len()
                 {
                     scene.shapes.remove(n);
+                    if n < self.born.len() {
+                        self.born.remove(n);
+                    }
                 }
                 crate::testhook::log_always("drawing_removed", format!("shape={n}"));
                 self.events.send(OverlayEvent::DismissShape(n));
@@ -1018,6 +1065,7 @@ impl<S: Surfaces> Hud<S> {
         let inputs = self.windows.poll()?;
         self.poll_menu()?;
         self.poll_drawings()?;
+        self.tick_art()?;
         self.poll_fx()?;
         let Some(scene) = &self.scene else {
             return Ok(());

@@ -127,12 +127,12 @@ fn reflex_words(text: &str) -> Option<Vec<String>> {
         .collect();
     loop {
         let before = words.len();
-        for lead in [&["hey"][..], &["ok"], &["okay"], &["jarvis"], &["please"], &["can", "you"], &["could", "you"], &["will", "you"], &["just"]] {
+        for lead in [&["hey"][..], &["ok"], &["okay"], &["jarvis"], &["javi's"], &["javis"], &["please"], &["can", "you"], &["could", "you"], &["will", "you"], &["just"]] {
             if words.len() > lead.len() && words.iter().zip(lead.iter()).all(|(w, l)| w == l) {
                 words.drain(..lead.len());
             }
         }
-        if words.last().is_some_and(|w| w == "please" || w == "jarvis") {
+        if words.last().is_some_and(|w| w == "please" || w == "jarvis" || w == "javi's" || w == "javis") {
             words.pop();
         }
         if words.len() == before {

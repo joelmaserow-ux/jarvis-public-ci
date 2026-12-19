@@ -559,7 +559,8 @@ impl Owner {
         self.pending = None;
         self.status.observation_id = None;
         self.last = None;
-        self.shapes.clear();
+        // FOUNDER-RULE Joel 19 Dec 2026: a drawing stays until he says clear (or Jarvis clears it); speaking again no longer wipes it.
+        // FIX-CLASS drawing-wiped-on-next-utterance OWNER: control/owner.rs interrupt TEST: cargo test --test control_suite drawing_stays
         // Poll cancellation while releasing. An in-flight apply may still hold
         // the backend lock that release_all_inputs needs. A hidden HUD also
         // needs its paired restore before we present the new state.

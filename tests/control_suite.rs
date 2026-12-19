@@ -347,7 +347,9 @@ async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator(
     assert!(paused.scene_revision > before.scene_revision);
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
     assert!(io.trace.lock().unwrap().contains(&"release"));
-    assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
+    // FOUNDER-RULE Joel 19 Dec 2026: ("rocket wiped when he spoke again") a drawing stays through an interruption until he
+    // says clear; this test used to expect the wipe. FIX-CLASS drawing-wiped-on-next-utterance TEST: cargo test --test control_suite
+    assert_eq!(io.scenes.lock().unwrap().last().unwrap().shapes.len(), 1, "the drawing must survive the takeover");
     assert!(pending.await.unwrap().is_err());
     assert!(matches!(
         control

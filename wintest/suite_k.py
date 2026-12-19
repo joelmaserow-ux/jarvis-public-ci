@@ -112,7 +112,7 @@ class Ctx:
             for f in ("cake.html", "cookies.html"):
                 subprocess.Popen([c, f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
             time.sleep(2)
-        self.app = J.App("k", real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet")}, in_shots=True)
+        self.app = J.App("k", real=True, extra_env={"JARVIS_CHROME_USER_DATA_DIR": r"C:\chrome-k", "JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet")}, in_shots=True)
         self.app.wait_ready()
 
     def listen_on(self):

@@ -9,7 +9,7 @@ const JUNK: &[&str] = &["", "you", "thank you", "thanks for watching", "bye", "u
 
 static DISMISS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"\bdismiss(ed)?\W+(j[ae]r\W*v[aeiu]s|jarvis|jervis|travis|charvis)\b",
+        r"\bdismiss(ed)?\W+(j[ae]r?\W*v[aeiu]'?s|jarvis|jervis|travis|charvis)\b",
         r"\b(you\W*re|you are|your)\W+dismissed\b",
     ]
     .iter()
@@ -18,7 +18,10 @@ static DISMISS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 static STOP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(stop|cancel|stop stop|stop it|stop now|abort|halt)\W*$").unwrap());
+    // Jarvis 1.5.1 (Suite K5, Joel 19 Dec 2026 "change your mind during a message"): "actually, don't do that",
+    // "never mind", "forget it" stop the running task locally in well under a second instead of a Claude round trip.
+    // "undo that" is NOT here: it removes the last drawing (K7).
+    LazyLock::new(|| Regex::new(r"^(?:(?:actually|no|wait|oh|jarvis|please|ok|okay)\W+)*(?:stop|cancel|stop stop|stop it|stop now|abort|halt|stop that|cancel that|(?:don'?t|do not) do (?:that|it|this)|never ?mind|forget (?:it|that|about it))(?:\W+(?:please|jarvis|then))*\W*$").unwrap());
 
 /// Lowercase letters, apostrophes and single spaces only.
 pub fn norm(text: &str) -> String {
@@ -60,7 +63,35 @@ pub fn clean_transcript(raw: &str) -> String {
         }
     }
     // An unterminated bracket swallowed the rest of the line: treat that as no speech.
-    collapse_repeats(&out.split_whitespace().collect::<Vec<_>>().join(" "))
+    fix_app_names(&collapse_repeats(&out.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// FIX-CLASS app-name-misheard (7b5c0, 19 Dec 2026; FOUNDER-RULE Joel 19 Dec 2026: "misheard Chrome as crime"): the speech
+/// model writes app names as common words (Chrome as crime). Where the word sits like an app name (after open, launch,
+/// switch to, in, on; or before browser, window, tab) it is put right. OWNER: voice/phrase.rs fix_app_names
+/// TEST: cargo test --lib app_names
+pub fn fix_app_names(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let verbs = r"(?i)(?P<pre>\b(?:open|opened|launch|start|run|use|using|switch to|go to|close)\s+(?:the\s+)?)";
+        let mk = |words: &str, to: &'static str| (Regex::new(&format!(r"{verbs}(?:{words})\b")).unwrap(), to);
+        vec![
+            mk("crime|crom|krome|chrom|crumb", "Chrome"),
+            mk("ex cell", "Excel"),
+            mk("out look", "Outlook"),
+            mk("what's app|whats app", "WhatsApp"),
+            mk("note pad", "Notepad"),
+        ]
+    });
+    static AFTER: OnceLock<Regex> = OnceLock::new();
+    let after = AFTER.get_or_init(|| Regex::new(r"(?i)\b(?:crime|krome)\s+(?P<next>browser|window|windows|tab|tabs)\b").unwrap());
+    let mut out = text.to_owned();
+    for (re, to) in rules {
+        out = re.replace_all(&out, |c: &regex::Captures| format!("{}{}", &c["pre"], to)).into_owned();
+    }
+    after.replace_all(&out, "Chrome $next").into_owned()
 }
 
 /// Jarvis 1.3.0: the small fast model sometimes writes a short sentence twice ("Close three tabs. Close three
@@ -161,7 +192,8 @@ const STARTERS: &[&str] = &[
 /// Words people use to start a sentence that carry no meaning of their own.
 const LEAD_FILLER: &[&str] = &["hey", "ok", "okay", "so", "well", "um", "uh", "and", "then", "now", "just", "oh", "alright"];
 
-const NAME_VARIANTS: &[&str] = &["jarvis", "jervis", "travis", "charvis", "jarvas", "jarvus"];
+// Jarvis 1.5.1: "javi's"/"javis" is how tiny.en hears an Australian "Jarvis" (au-clips eval 19 Dec 2026).
+pub const NAME_VARIANTS: &[&str] = &["jarvis", "jervis", "travis", "charvis", "jarvas", "jarvus", "javi's", "javis", "jarvi's"];
 
 /// Is this speech meant for the assistant? A local, free check run before Claude. It is deliberately
 /// generous: it only says no to plain talk between people (a statement about someone else, a one or two
@@ -207,6 +239,18 @@ pub fn addressed(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_names_misheard_as_common_words_are_put_right() {
+        use super::fix_app_names as f;
+        assert_eq!(f("Open crime and go to instagram.com/mrbeast"), "Open Chrome and go to instagram.com/mrbeast");
+        assert_eq!(f("open the crime browser"), "open the Chrome browser");
+        assert_eq!(f("Switch to ex cell, then open out look."), "Switch to Excel, then open Outlook.");
+        // Planted: a real sentence about crime is left alone.
+        assert_eq!(f("Search for crime statistics in Sydney"), "Search for crime statistics in Sydney");
+        assert_eq!(f("Open Chrome"), "Open Chrome");
+        assert_eq!(f("Write a note about crime and punishment"), "Write a note about crime and punishment");
+    }
+
     use super::*;
 
     #[test]
@@ -307,6 +351,25 @@ mod tests {
             "I said open WhatsApp",
         ] {
             assert!(addressed(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn australian_mishearings_of_the_name_still_count() {
+        // Jarvis 1.5.1 item 9: tiny.en hears an Australian "Jarvis" as "Javi's" (au-clips eval 19 Dec 2026).
+        assert!(addressed("Javi's, scroll down"));
+        assert!(addressed("javis what time is it"));
+        assert!(is_dismiss("dismiss Javi's"));
+        assert!(is_dismiss("Dismiss Jarvis"));
+    }
+
+    #[test]
+    fn changing_your_mind_stops_at_once() {
+        for line in ["Actually, don't do that.", "actually dont do that", "No, don't do that", "Never mind.", "forget it", "Stop.", "wait, cancel that"] {
+            assert!(is_stop(line), "{line}");
+        }
+        for line in ["undo that", "don't do that again tomorrow, open YouTube", "open YouTube", "stop the music on Spotify"] {
+            assert!(!is_stop(line), "{line}");
         }
     }
 }

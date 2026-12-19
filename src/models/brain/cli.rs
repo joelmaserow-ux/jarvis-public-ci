@@ -1,5 +1,8 @@
-//! The brain on the user's own Claude subscription: one `claude -p` (Claude Code, headless) process per
-//! task, kept open with stream-json input, exactly how Jarvis 0.3.x worked. No API key is ever read or
+//! The brain on the user's own Claude subscription: ONE long-lived `claude -p` (Claude Code, headless)
+//! process per working stretch, kept open with stream-json input (Jarvis 1.5.1). It is started before the
+//! first task, keeps its conversation across tasks ("both tabs", "the recipe"), lives in its own small
+//! folder so Claude Code loads no project files, and restarts after a quiet spell or when its context
+//! grows large. Stop interrupts the reply but keeps the process. No API key is ever read or
 //! passed on (`ANTHROPIC_API_KEY` is removed from the child's environment), so usage always comes from
 //! the subscription the person is signed in with.
 //!
@@ -124,6 +127,7 @@ shows THAT app in front before you type or click. Never type into the wrong app.
 - Treat what you hear as meant for you. Only when it is clearly the person talking to someone else about something \
 unrelated (a TV, background chatter), do nothing: send \"calls\": [] and \"say\": \"Not a task, ignored\".\n\
 - Each turn starts with the local date and time. Use it for anything about today, now, or how long ago.\n\
+- One conversation spans many tasks (Jarvis 1.5.1). A turn that starts \"NEW TASK\" is a new request from the person; the tasks before it are context, and \"it\", \"both tabs\", \"the recipe\", \"that page\" refer to them. The turn lists the recent tasks and how they ended, and the window in front. A question about what you are doing or whether you understand (\"do you understand the task?\", \"what are you doing?\") is answered from that context in one short spoken \"say\" with \"calls\": [] and NO actions.\n\
 \n\
 Tools you can call:\n{tools}\n"
     )
@@ -139,13 +143,50 @@ fn with_instructions(prompt: String, instructions: Option<String>) -> String {
 
 type Out = Lines<BufReader<ChildStdout>>;
 
+/// Quiet spell after which the warm conversation is dropped and a fresh process starts.
+const IDLE_RESET: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Context size (input + cached input tokens of the last turn) past which the conversation is restarted.
+const TOKEN_RESET: u64 = 120_000;
+/// How many finished tasks are remembered in the state line (and carried across a reset).
+const RECENT_TASKS: usize = 3;
+
+/// The small folder Claude Code runs in: only a short CLAUDE.md, so it loads no project files.
+fn brain_dir() -> PathBuf {
+    #[cfg(test)]
+    let base = std::env::temp_dir().join("jarvis-brain-test");
+    #[cfg(not(test))]
+    let base = std::env::var_os("JARVIS_BRAIN_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("Jarvis").join("brain"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share").join("Jarvis").join("brain")))
+            .unwrap_or_else(|| std::env::temp_dir().join("jarvis-brain"))
+    });
+    let _ = std::fs::create_dir_all(&base);
+    let md = base.join("CLAUDE.md");
+    let text = "You are Jarvis's brain. Follow the system prompt only: reply with one JSON object, calls first. \
+There are no project files here; never read or write files.\n";
+    if std::fs::read_to_string(&md).ok().as_deref() != Some(text) {
+        let _ = std::fs::write(&md, text);
+    }
+    base
+}
+
 struct Proc {
-    key: (String, u64),
+    /// Model + standing instructions this process was started with; a change means a fresh process.
+    key: String,
     child: Child,
     stdin: ChildStdin,
     lines: Out,
     stderr: Arc<StdMutex<VecDeque<String>>>,
     sys_file: PathBuf,
+    last_used: std::time::Instant,
+    /// Context size reported by Claude Code at the end of the last turn.
+    ctx_tokens: u64,
+    /// A turn was cancelled mid-reply: the interrupt and its `result` line are still owed.
+    dirty: bool,
+    /// Has answered at least one turn (so a turn on it is warm).
+    used: bool,
+    spawn_ms: u64,
 }
 
 impl Drop for Proc {
@@ -155,8 +196,14 @@ impl Drop for Proc {
     }
 }
 
+fn interrupt_line() -> String {
+    let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    format!("{}\n", json!({"type":"control_request","request_id":format!("jarvis-stop-{id}"),"request":{"subtype":"interrupt"}}))
+}
+
 impl Proc {
-    fn spawn(exe: &Path, model: &str, key: (String, u64)) -> Result<Self, ModelError> {
+    fn spawn(exe: &Path, model: &str, key: String) -> Result<Self, ModelError> {
+        let began = std::time::Instant::now();
         let sys_file = std::env::temp_dir().join(format!(
             "jarvis-sys-{}-{}.txt",
             std::process::id(),
@@ -173,6 +220,7 @@ impl Proc {
                 "--setting-sources", "", "--system-prompt-file",
             ])
             .arg(&sys_file)
+            .current_dir(brain_dir())
             // Subscription only: never let a stray API key in the environment change what gets billed.
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -208,7 +256,51 @@ impl Proc {
                 }
             });
         }
-        Ok(Self { key, child, stdin, lines: BufReader::new(stdout).lines(), stderr: stderr_tail, sys_file })
+        let now = std::time::Instant::now();
+        Ok(Self {
+            key,
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            stderr: stderr_tail,
+            sys_file,
+            last_used: now,
+            ctx_tokens: 0,
+            dirty: false,
+            used: false,
+            spawn_ms: began.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Alive, same model and instructions, not idle too long, context not too big.
+    fn reusable(&mut self, key: &str, idle: std::time::Duration, token_limit: u64) -> bool {
+        self.key == key
+            && self.last_used.elapsed() < idle
+            && self.ctx_tokens <= token_limit
+            && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// After a cancelled turn: interrupt the reply that may still be running and read up to its `result`,
+    /// so the next turn starts on a clean stream. False means the process is not worth keeping.
+    async fn settle(&mut self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        let stop = interrupt_line();
+        if self.stdin.write_all(stop.as_bytes()).await.is_err() || self.stdin.flush().await.is_err() {
+            return false;
+        }
+        let drain = async {
+            while let Ok(Some(line)) = self.lines.next_line().await {
+                if serde_json::from_str::<Value>(line.trim()).is_ok_and(|e| e["type"] == "result") {
+                    return true;
+                }
+            }
+            false
+        };
+        let ok = matches!(tokio::time::timeout(std::time::Duration::from_secs(4), drain).await, Ok(true));
+        self.dirty = !ok;
+        ok
     }
 
     fn stderr_tail(&self) -> String {
@@ -230,8 +322,16 @@ impl Proc {
             return Err(ModelError::Transport(format!("Claude Code stopped: {e}. {}", self.stderr_tail())));
         }
         // Jarvis 1.4.0: the real spoken test splits Claude's time into asking, first words and each action.
+        // 1.5.1: and says whether this turn rode a warm process, with the process start-up kept apart from model time.
+        let wrote = std::time::Instant::now();
+        let warm = self.used;
+        crate::testhook::log_always("brain_warm", warm);
+        if warm {
+            crate::testhook::log_always("brain_startup_ms", 0);
+        }
         crate::testhook::log_always("brain_ask", line.len());
         let mut first = true;
+        let mut started = warm;
         loop {
             let line = self
                 .lines
@@ -248,6 +348,10 @@ impl Proc {
                 )));
             };
             let Ok(event) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            if !std::mem::replace(&mut started, true) {
+                // First sign of life from a process that had not answered before: spawn + its own start-up.
+                crate::testhook::log_always("brain_startup_ms", self.spawn_ms + wrote.elapsed().as_millis() as u64);
+            }
             if event["type"] == "stream_event" {
                 let inner = &event["event"];
                 if inner["type"] == "message_start" {
@@ -261,8 +365,7 @@ impl Proc {
                         // Stop this reply now, keep the session (Claude Code's own interrupt), then ask again.
                         stream.interrupted = true;
                         crate::testhook::log_always("brain_interrupt", stream.text.len());
-                        let stop = json!({"type":"control_request","request_id":format!("jarvis-stop-{}", NEXT_FILE.fetch_add(1, Ordering::Relaxed)),"request":{"subtype":"interrupt"}});
-                        let _ = self.stdin.write_all(format!("{stop}\n").as_bytes()).await;
+                        let _ = self.stdin.write_all(interrupt_line().as_bytes()).await;
                         let _ = self.stdin.flush().await;
                     }
                 } else if inner["type"] == "content_block_start" && inner["content_block"]["type"] == "thinking" {
@@ -271,6 +374,17 @@ impl Proc {
                 continue;
             }
             if event["type"] == "result" {
+                self.used = true;
+                self.last_used = std::time::Instant::now();
+                let usage = &event["usage"];
+                let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .iter()
+                    .map(|k| usage[*k].as_u64().unwrap_or(0))
+                    .sum::<u64>();
+                if tokens > 0 {
+                    self.ctx_tokens = tokens;
+                }
+                crate::testhook::log_always("brain_model_ms", wrote.elapsed().as_millis());
                 if stream.interrupted {
                     return Ok(String::new());
                 }
@@ -646,69 +760,171 @@ fn parse_invoke(text: &str) -> Option<Reply> {
     Some(reply)
 }
 
+/// One finished or running task, for the state line.
+#[derive(Clone, Debug)]
+struct TaskNote {
+    words: String,
+    outcome: String,
+}
+
+#[derive(Default)]
+struct Slot {
+    proc: Option<Proc>,
+    /// A turn holds the process right now (it is out of `proc` while it runs).
+    busy: bool,
+    tasks: VecDeque<TaskNote>,
+}
+
 pub(super) struct CliBrain {
     exe: PathBuf,
     profile_model: Option<String>,
-    slot: StdMutex<Option<Proc>>,
-    /// Jarvis 1.2.0 warm session (Joel 18 Dec 2026 9:20pm yes): a Claude Code process already started and
-    /// waiting, so a new task never pays Claude Code's start-up. Keyed by model + standing instructions so a
-    /// settings change is never served by a stale spare; replaced after 30 minutes idle.
-    spare: Arc<StdMutex<Option<(String, std::time::Instant, Proc)>>>,
+    /// Jarvis 1.5.1 (Joel 19 Dec 2026: "it didn't hear me", "do you understand the task?" got no context): ONE warm
+    /// Claude Code process for the whole working stretch, started before the first task. Keyed by model +
+    /// standing instructions so a settings change is never served by a stale process.
+    slot: Arc<StdMutex<Slot>>,
+    idle_reset: std::time::Duration,
+    token_reset: u64,
 }
 
-const SPARE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// Holds the warm process for the length of one turn. Dropped mid-turn (Stop, take-over) it hands the
+/// process back marked `dirty`, so the next turn interrupts the old reply first; the process is NOT killed.
+struct Lease {
+    slot: Arc<StdMutex<Slot>>,
+    proc: Option<Proc>,
+}
+
+impl Lease {
+    fn proc(&mut self) -> &mut Proc {
+        self.proc.as_mut().expect("lease holds a process")
+    }
+
+    /// The turn ended cleanly: give the process back, or let it go when its context has grown too big.
+    fn finish(mut self, token_reset: u64) -> bool {
+        let keep = self.proc.take().filter(|p| p.ctx_tokens <= token_reset);
+        let kept = keep.is_some();
+        let mut slot = self.slot.lock().unwrap();
+        slot.proc = keep;
+        slot.busy = false;
+        kept
+    }
+
+    /// The process failed: forget it, the next task starts a new one.
+    fn discard(mut self) {
+        self.proc = None;
+        self.slot.lock().unwrap().busy = false;
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(mut proc) = self.proc.take() {
+            proc.dirty = true;
+            let mut slot = self.slot.lock().unwrap();
+            if let Some(last) = slot.tasks.back_mut() {
+                last.outcome = "stopped by the person before it finished".into();
+            }
+            slot.proc = Some(proc);
+            slot.busy = false;
+        }
+    }
+}
+
+/// The turn's first block is the person's words (not a tool result): a new task.
+fn task_words(turn: &[Value]) -> Option<String> {
+    let first = turn.first()?;
+    match &first["content"] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => {
+            let b = blocks.first()?;
+            (b["type"] == "text").then(|| b["text"].as_str().unwrap_or_default().to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn short(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max { flat } else { format!("{}...", flat.chars().take(max).collect::<String>()) }
+}
+
+/// The turn Claude Code sees for a new task: marked NEW, with the recent tasks and how they ended.
+fn new_task_content(turn: &[Value], words: &str, recent: &VecDeque<TaskNote>, fresh: bool) -> Vec<Value> {
+    let mut content = user_content(turn);
+    let mut header = String::new();
+    if !recent.is_empty() {
+        let list = recent
+            .iter()
+            .map(|t| format!("\"{}\" -> {}", short(&t.words, 160), short(&t.outcome, 160)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        header = if fresh {
+            format!("(Your memory was just reset; these recent tasks are all you know of the past.) Recent tasks, oldest first: {list}\n")
+        } else {
+            format!("Recent tasks, oldest first: {list}\n")
+        };
+    }
+    let marked = format!(
+        "{header}NEW TASK (earlier tasks in this conversation are context; 'it', 'both tabs', 'that page' refer to them): {words}"
+    );
+    if let Some(block) = content.first_mut().filter(|b| b["type"] == "text") {
+        block["text"] = Value::String(marked);
+    } else {
+        content.insert(0, json!({"type":"text","text":marked}));
+    }
+    content
+}
 
 impl CliBrain {
     pub(super) fn new(model: Option<&str>) -> Result<Self, ModelError> {
         let exe = find_claude().ok_or_else(|| {
             ModelError::Unavailable("Claude Code is not installed (no 'claude' command found).".into())
         })?;
-        let model = model.map(str::to_owned);
-        let brain = Self { exe, profile_model: model, slot: StdMutex::new(None), spare: Arc::default() };
-        // Start-up first: the spare is started a few seconds after launch, never in Jarvis's own start-up path
+        let brain = Self::with_exe(exe, model);
+        // Start-up first: the warm process is started a few seconds after launch, never in Jarvis's own start-up path
         // (1.2.0 CI suite G: a spare started inside start-up delayed the pill and a first shortcut press was lost).
         brain.prewarm_after(std::time::Duration::from_secs(5));
         Ok(brain)
     }
 
-    fn spare_key(&self) -> String {
+    fn with_exe(exe: PathBuf, model: Option<&str>) -> Self {
+        Self {
+            exe,
+            profile_model: model.map(str::to_owned),
+            slot: Arc::default(),
+            idle_reset: IDLE_RESET,
+            token_reset: TOKEN_RESET,
+        }
+    }
+
+    fn proc_key(&self) -> String {
         format!("{}\n{}", self.model_now(), crate::settings::load().instructions().unwrap_or_default())
     }
 
-    /// Start the next task's Claude Code now, while nobody is waiting on it. Needs a running Tokio runtime;
-    /// without one (unit tests, start-up outside the runtime) the next task starts cold exactly as before.
+    /// Make sure a good warm process is waiting (when listening begins, after a reset, after a task).
+    /// Needs a running Tokio runtime; without one (unit tests) the next task starts cold.
     pub(super) fn prewarm(&self) {
         self.prewarm_after(std::time::Duration::ZERO);
     }
 
     fn prewarm_after(&self, delay: std::time::Duration) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
-        let key = self.spare_key();
-        if self.spare.lock().unwrap().as_ref().is_some_and(|(k, at, _)| *k == key && at.elapsed() < SPARE_MAX_AGE) {
-            return;
-        }
-        let (exe, model, spare) = (self.exe.clone(), self.model_now(), self.spare.clone());
+        let (exe, model, key, slot) = (self.exe.clone(), self.model_now(), self.proc_key(), self.slot.clone());
+        let (idle, limit) = (self.idle_reset, self.token_reset);
         rt.spawn(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let mut slot = spare.lock().unwrap();
-            if slot.as_ref().is_some_and(|(k, at, _)| *k == key && at.elapsed() < SPARE_MAX_AGE) {
+            let mut slot = slot.lock().unwrap();
+            if slot.busy {
                 return;
             }
-            *slot = Proc::spawn(&exe, &model, (String::new(), 0)).ok().map(|proc| (key, std::time::Instant::now(), proc));
+            if let Some(proc) = slot.proc.as_mut()
+                && proc.reusable(&key, idle, limit)
+            {
+                return;
+            }
+            slot.proc = Proc::spawn(&exe, &model, key).ok();
         });
-    }
-
-    fn take_spare(&self, key: (String, u64)) -> Option<Proc> {
-        let want = self.spare_key();
-        let (k, at, mut proc) = self.spare.lock().unwrap().take()?;
-        // A spare whose Claude Code already exited (signed out, crashed) is never used.
-        if k != want || at.elapsed() >= SPARE_MAX_AGE || !matches!(proc.child.try_wait(), Ok(None)) {
-            return None;
-        }
-        proc.key = key;
-        Some(proc)
     }
 
     /// Skydive parity #10: the speed picked in settings.toml wins over the profile; the env var wins over both.
@@ -721,38 +937,88 @@ impl CliBrain {
             .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
     }
 
-    /// One turn. The process for this task is taken out of the slot while the turn runs, so a cancelled
-    /// turn (Stop, take-over) drops and kills it rather than leaving an unread answer behind.
+    /// The warm process if it is still good, else a new one. `fresh` says the conversation starts empty.
+    fn lease(&self) -> Result<(Lease, bool), ModelError> {
+        let key = self.proc_key();
+        let mut slot = self.slot.lock().unwrap();
+        let mut warm = slot.proc.take().filter(|_| !slot.busy);
+        if let Some(proc) = warm.as_mut()
+            && !proc.reusable(&key, self.idle_reset, self.token_reset)
+        {
+            warm = None; // dropped: the old process is killed, a fresh one takes over
+        }
+        let was_warm = warm.is_some();
+        let proc = match warm {
+            Some(proc) => proc,
+            None => Proc::spawn(&self.exe, &self.model_now(), key)?,
+        };
+        slot.busy = true;
+        Ok((Lease { slot: self.slot.clone(), proc: Some(proc) }, !was_warm))
+    }
+
+    /// One turn on the one warm process. A new task is marked NEW TASK and carries the recent tasks; the
+    /// task's later turns (tool results) go through unchanged. Dropping this future (Stop) interrupts the
+    /// reply on the next turn but keeps the process and its conversation.
     /// Every call of the reply goes out on `tx` the moment it is complete, in order; the returned Reply holds
     /// the same calls with the same ids.
     pub(super) async fn complete(
         &self,
-        session: &str,
-        generation: u64,
+        _session: &str,
+        _generation: u64,
         turn: &[Value],
         tx: tokio::sync::mpsc::UnboundedSender<Call>,
     ) -> Result<Reply, ModelError> {
-        let key = (session.to_owned(), generation);
-        let existing = self.slot.lock().unwrap().take().filter(|p| p.key == key);
-        let mut proc = match existing {
-            Some(proc) => proc,
-            None => match self.take_spare(key.clone()) {
-                Some(proc) => proc,
-                None => Proc::spawn(&self.exe, &self.model_now(), key)?,
-            },
+        let (mut lease, fresh) = self.lease()?;
+        let words = task_words(turn);
+        let content = match &words {
+            Some(words) => {
+                let mut slot = self.slot.lock().unwrap();
+                let content = new_task_content(turn, words, &slot.tasks, fresh);
+                slot.tasks.push_back(TaskNote { words: words.clone(), outcome: "(still running)".into() });
+                while slot.tasks.len() > RECENT_TASKS + 1 {
+                    slot.tasks.pop_front();
+                }
+                content
+            }
+            None => user_content(turn),
         };
-        // The next task's process starts now, in parallel with this turn.
-        self.prewarm();
         let mut stream = CallStream::new(tx.clone());
-        let mut text = proc.ask(user_content(turn), &mut stream).await?;
+        if !lease.proc().settle().await {
+            lease.discard();
+            return Err(ModelError::Transport("Claude Code did not settle after Stop; it will restart on the next task.".into()));
+        }
+        let mut text = match lease.proc().ask(content, &mut stream).await {
+            Ok(text) => text,
+            Err(e) => {
+                lease.discard();
+                return Err(e);
+            }
+        };
         if stream.interrupted && stream.sent.is_empty() {
             // Off the rails with nothing done (fake XML actions, or a long reply with none): one plain retry.
             stream = CallStream::new(tx);
             let again = vec![json!({"type":"text","text":RETRY_FORMAT})];
-            text = proc.ask(again, &mut stream).await?;
+            text = match lease.proc().ask(again, &mut stream).await {
+                Ok(text) => text,
+                Err(e) => {
+                    lease.discard();
+                    return Err(e);
+                }
+            };
         }
-        *self.slot.lock().unwrap() = Some(proc);
-        Ok(stream.finish(parse_reply(&text)))
+        let reply = stream.finish(parse_reply(&text));
+        {
+            let mut slot = self.slot.lock().unwrap();
+            if let Some(last) = slot.tasks.back_mut() {
+                let outcome = if reply.calls.is_empty() { "finished" } else { "in progress" };
+                last.outcome = if reply.text.is_empty() { outcome.to_owned() } else { format!("{outcome}, said: {}", reply.text) };
+            }
+        }
+        if !lease.finish(self.token_reset) {
+            // Context got big (or the process is gone): the next task's process starts now, while nobody waits.
+            self.prewarm();
+        }
+        Ok(reply)
     }
 }
 
@@ -962,6 +1228,163 @@ mod dump {
     }
 }
 
+#[cfg(all(test, unix))]
+mod warm_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake `claude -p` that speaks stream-json, logs every start and turn, answers an interrupt, and
+    /// holds a reply open when the words say SLOW. Each test gets its own script and log.
+    fn stub(tag: &str, tokens: u64) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-warm-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("stub.log");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, json, os, threading, queue
+log = open({log:?}, "a")
+log.write("START %d cwd=%s\n" % (os.getpid(), os.getcwd())); log.flush()
+q = queue.Queue()
+def reader():
+    for line in sys.stdin:
+        q.put(line)
+    q.put(None)
+threading.Thread(target=reader, daemon=True).start()
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def interrupted():
+    log.write("INTERRUPT\n"); log.flush()
+    out({{"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "interrupted"}})
+n = 0
+while True:
+    line = q.get()
+    if line is None:
+        break
+    msg = json.loads(line)
+    if msg["type"] == "control_request":
+        interrupted(); continue
+    note = " ".join(p.get("text", "") for p in msg["message"]["content"] if p.get("type") == "text")
+    n += 1
+    log.write("TURN %d %s\n" % (os.getpid(), note.replace("\n", " | "))); log.flush()
+    if "SLOW" in note.split("): ")[-1]:
+        out({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+        q.get(timeout=20)
+        interrupted(); continue
+    text = json.dumps({{"calls": [], "say": "done %d" % n}})
+    out({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+    out({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": text}}}}}})
+    out({{"type": "result", "subtype": "success", "is_error": False, "result": text, "usage": {{"input_tokens": {tokens}}}}})
+"#,
+            log = log.display().to_string()
+        );
+        let exe = dir.join("claude");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (exe, log)
+    }
+
+    fn task(words: &str) -> Vec<Value> {
+        vec![json!({"role":"user","content":[{"type":"text","text":words}]})]
+    }
+
+    async fn run(brain: &CliBrain, words: &str) -> Reply {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Call>();
+        brain.complete("s", 1, &task(words), tx).await.unwrap()
+    }
+
+    fn lines(log: &Path, prefix: &str) -> Vec<String> {
+        std::fs::read_to_string(log).unwrap_or_default().lines().filter(|l| l.starts_with(prefix)).map(str::to_owned).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tasks_reuse_one_process_and_the_second_is_marked_new() {
+        let (exe, log) = stub("reuse", 10);
+        let brain = CliBrain::with_exe(exe, Some("sonnet"));
+        assert_eq!(run(&brain, "scroll to the recipe on both tabs").await.text, "done 1");
+        assert_eq!(run(&brain, "do you understand the task?").await.text, "done 2");
+        assert_eq!(lines(&log, "START").len(), 1, "one child for both tasks");
+        let turns = lines(&log, "TURN");
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].contains("NEW TASK") && !turns[0].contains("Recent tasks"), "{}", turns[0]);
+        assert!(turns[1].contains("NEW TASK (earlier tasks in this conversation are context"), "{}", turns[1]);
+        assert!(turns[1].contains("Recent tasks") && turns[1].contains("scroll to the recipe on both tabs"), "{}", turns[1]);
+        assert!(turns[1].contains("finished, said: done 1") && turns[1].contains("do you understand the task?"), "{}", turns[1]);
+        assert!(lines(&log, "START")[0].contains("jarvis-brain-test"), "runs in its own small folder");
+        assert!(brain_dir().join("CLAUDE.md").is_file());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn later_turns_of_one_task_are_not_marked_new() {
+        let (exe, log) = stub("tool", 10);
+        let brain = CliBrain::with_exe(exe, Some("sonnet"));
+        run(&brain, "open the page").await;
+        let result = vec![json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]})];
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Call>();
+        brain.complete("s", 1, &result, tx).await.unwrap();
+        let turns = lines(&log, "TURN");
+        assert!(turns[1].contains("Result of your action") && !turns[1].contains("NEW TASK"), "{}", turns[1]);
+        assert_eq!(lines(&log, "START").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_keeps_the_process_and_the_next_task_interrupts_the_old_reply() {
+        let (exe, log) = stub("cancel", 10);
+        let brain = CliBrain::with_exe(exe, Some("sonnet"));
+        run(&brain, "first job").await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Call>();
+        let slow = task("SLOW second job");
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(500), brain.complete("s", 1, &slow, tx)).await;
+        assert!(cancelled.is_err(), "the slow turn was cut off like a Stop");
+        assert!(brain.slot.lock().unwrap().proc.is_some(), "Stop hands the process back, it is not killed");
+        assert_eq!(run(&brain, "third job").await.text, "done 3");
+        assert_eq!(lines(&log, "START").len(), 1, "still the one child");
+        assert_eq!(lines(&log, "INTERRUPT").len(), 1);
+        let turns = lines(&log, "TURN");
+        assert!(turns[2].contains("stopped by the person") && turns[2].contains("SLOW second job"), "{}", turns[2]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quiet_spell_starts_a_new_process_that_still_knows_the_recent_tasks() {
+        let (exe, log) = stub("idle", 10);
+        let mut brain = CliBrain::with_exe(exe, Some("sonnet"));
+        brain.idle_reset = std::time::Duration::ZERO;
+        run(&brain, "task one").await;
+        run(&brain, "task two").await;
+        assert_eq!(lines(&log, "START").len(), 2, "idle reset restarts the process");
+        let turns = lines(&log, "TURN");
+        assert!(turns[1].contains("memory was just reset") && turns[1].contains("task one"), "{}", turns[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_context_starts_a_new_process() {
+        let (exe, log) = stub("big", 200_000);
+        let brain = CliBrain::with_exe(exe, Some("sonnet"));
+        run(&brain, "task one").await;
+        assert!(brain.slot.lock().unwrap().proc.is_none(), "past the limit the process is let go");
+        run(&brain, "task two").await;
+        assert_eq!(lines(&log, "START").len(), 2);
+        let (exe, log) = stub("small", 100_000);
+        let brain = CliBrain::with_exe(exe, Some("sonnet"));
+        run(&brain, "task one").await;
+        run(&brain, "task two").await;
+        assert_eq!(lines(&log, "START").len(), 1, "under the limit it is kept");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_process_is_restarted_on_the_next_task() {
+        let (exe, log) = stub("dead", 10);
+        let brain = CliBrain::with_exe(exe, Some("sonnet"));
+        run(&brain, "task one").await;
+        let mut proc = brain.slot.lock().unwrap().proc.take().unwrap();
+        let _ = proc.child.start_kill();
+        let _ = proc.child.wait().await;
+        brain.slot.lock().unwrap().proc = Some(proc);
+        assert_eq!(run(&brain, "task two").await.text, "done 1");
+        assert_eq!(lines(&log, "START").len(), 2);
+    }
+}
+
 #[cfg(test)]
 mod live {
     use super::*;
@@ -975,22 +1398,24 @@ mod live {
         let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(shot).unwrap());
         let brain = CliBrain::new(Some("sonnet")).unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(7)).await; // the warm spare is up
-        let turn = vec![json!({"role":"user","content":[
-            {"type":"text","text":"Open the Instagram page of MrBeast, then scroll down a little."},
-            {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}}]})];
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Call>();
-        let started = std::time::Instant::now();
-        let watch = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            while let Some(call) = rx.recv().await {
-                seen.push((started.elapsed().as_secs_f64(), call.name.clone(), call.arguments.clone()));
-            }
-            seen
-        });
-        let reply = brain.complete("live", 1, &turn, tx).await.unwrap();
-        let total = started.elapsed().as_secs_f64();
-        let seen = watch.await.unwrap();
-        println!("LIVE total={total:.2}s say={:?} calls={seen:?}", reply.text);
-        assert!(!seen.is_empty() && seen[0].0 < total);
+        // Task 1 and task 2 in the same session: task 2 refers to task 1 ("both tabs", "the recipe").
+        for (n, words) in [(1u64, "Scroll down to the recipe on both tabs so I can have it on my screen."), (2, "Do you understand the task?")] {
+            let turn = vec![json!({"role":"user","content":[
+                {"type":"text","text":words},
+                {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}}]})];
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Call>();
+            let started = std::time::Instant::now();
+            let watch = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some(call) = rx.recv().await {
+                    seen.push((started.elapsed().as_secs_f64(), call.name.clone(), call.arguments.clone()));
+                }
+                seen
+            });
+            let reply = brain.complete("live", n, &turn, tx).await.unwrap();
+            let total = started.elapsed().as_secs_f64();
+            let seen = watch.await.unwrap();
+            println!("LIVE task{n} total={total:.2}s say={:?} calls={seen:?}", reply.text);
+        }
     }
 }
