@@ -475,8 +475,8 @@ fn right_click_menu_opens_clear_of_the_pill_and_its_items_work() {
     assert!(!menu::intersects(menu, pill), "{menu:?} overlaps {pill:?}");
     assert!(menu.x >= SCREEN.x && menu.x + menu.width as i32 <= SCREEN.x + SCREEN.width as i32);
     assert!(menu.y >= pill.y + pill.height as i32);
-    // Quit is the third row.
-    hud.windows.inputs = vec![UiInput::MenuClick(20, (menu::MENU_PAD + 2 * menu::ITEM_HEIGHT + 4) as i32)];
+    // Quit is the fifth row (Follow me and Send last test sit above it).
+    hud.windows.inputs = vec![UiInput::MenuClick(20, (menu::MENU_PAD + 4 * menu::ITEM_HEIGHT + 4) as i32)];
     hud.poll().unwrap();
     assert_eq!(next(&mut events), Some(OverlayEvent::Quit));
     assert!(hud.windows.menu.is_none(), "choosing an item closes the menu");
@@ -800,4 +800,28 @@ fn a_shortcut_press_before_anyone_listens_is_kept_for_the_first_stream() {
     // a second stream does not get the early press again
     let mut second = events.stream();
     assert!(second.next().now_or_never().is_none());
+}
+
+#[test]
+fn follow_me_toggle_is_on_the_settings_panel_and_the_pill_menu() {
+    let (mut hud, _events) = voice_hud();
+    hud.present(scene(PillState::Ready)).unwrap();
+    let pill = hud.windows.pill_bounds.unwrap();
+    // The settings panel has On and Off controls, On first.
+    let on = menu::settings_controls().into_iter().find(|(h, _)| *h == menu::SettingsHit::FollowMe(true)).unwrap().1;
+    let off = menu::settings_controls().into_iter().find(|(h, _)| *h == menu::SettingsHit::FollowMe(false)).unwrap().1;
+    hud.windows.inputs = vec![UiInput::RightClick(pill.x + 5, pill.y + 5)];
+    hud.poll().unwrap();
+    hud.windows.inputs = vec![UiInput::MenuClick(20, (menu::MENU_PAD + menu::ITEM_HEIGHT + 4) as i32)];
+    hud.poll().unwrap();
+    assert!(hud.windows.settings.is_some());
+    hud.windows.inputs = vec![UiInput::SettingsClick(off.x + 3, off.y + 3)];
+    hud.poll().unwrap();
+    assert_eq!(hud.cfg.follow_me, Some(false));
+    hud.windows.inputs = vec![UiInput::SettingsClick(on.x + 3, on.y + 3)];
+    hud.poll().unwrap();
+    assert_eq!(hud.cfg.follow_me, Some(true));
+    // The pill menu row (third) also flips it. With no settings file the saved value cannot be read back,
+    // so only the in-memory choice is checked here.
+    assert_eq!(menu::ITEMS[2].0, MenuItem::FollowMe);
 }

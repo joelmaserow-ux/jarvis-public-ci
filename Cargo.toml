@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "1.4.0"
+version = "1.5.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Windows voice and vision desktop control agent powered by Claude"
