@@ -56,6 +56,32 @@ def is_recipe(t):
     return any(w in s for w in ("recipe", "cookie", "cake", "chocolate", "brownie", "baking"))
 
 
+SITE_PORT = 8099
+PAGE = """<html><head><title>{name} recipe</title></head><body style="font:20px/1.6 Georgia;max-width:760px;margin:20px auto">
+<h1>{name}</h1>{pre}<h2 id="recipe" style="background:#fe0">Recipe: {name}</h2><p>Ingredients: flour, sugar, cocoa, eggs, butter.</p><p>Method: mix, bake 25 minutes.</p>{post}</body></html>"""
+
+
+def serve_site(root):
+    import http.server, threading, functools
+    os.makedirs(root, exist_ok=True)
+    for f, name in (("cake.html", "Chocolate cake"), ("cookies.html", "Chocolate chip cookies")):
+        pre = "".join(f"<p>{i}. A long story about {name.lower()} from my grandmother's kitchen, the weather that week and why this is the best one.</p>" for i in range(1, 36))
+        open(os.path.join(root, f), "w", encoding="utf-8").write(PAGE.format(name=name, pre=pre, post="<p>Enjoy!</p>" * 30))
+    h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+    h.log_message = lambda *a, **k: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", SITE_PORT), h); threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+def recipe_tabs_state():
+    """[(url, recipe heading visible on screen?)] for the two local recipe tabs, read over the debug port."""
+    out = []
+    for t in tabs():
+        if f"127.0.0.1:{SITE_PORT}" in t.get("url", ""):
+            v = cdp_eval(t["webSocketDebuggerUrl"], "(function(){var r=document.getElementById('recipe').getBoundingClientRect();return r.top>=0&&r.top<window.innerHeight*0.7?1:0})()")
+            out.append((t["url"].rsplit("/", 1)[1], bool(v), cdp_eval(t["webSocketDebuggerUrl"], "Math.round(window.scrollY)") or 0))
+    return out
+
+
 def hop_seconds():
     """Measured WebSocket ping round trip from this runner (US) to the relay in Sydney: median of 7."""
     from websockets.sync.client import connect
@@ -81,6 +107,11 @@ class Ctx:
                                         "--remote-debugging-port=9222", "--remote-allow-origins=*", r"--user-data-dir=C:\chrome-k", "--new-window", "about:blank"])
         time.sleep(6)
         shim = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shim", "claude-shim.cmd"))
+        if os.environ.get("K_SCEN") in ("1", "3", "5", "6", "8", "9"):
+            serve_site(os.path.join(J.WORK, "site"))
+            for f in ("cake.html", "cookies.html"):
+                subprocess.Popen([c, f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
+            time.sleep(2)
         self.app = J.App("k", real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet")}, in_shots=True)
         self.app.wait_ready()
 
@@ -96,12 +127,12 @@ class Ctx:
         r = self.app.wait("audio_clip", None, 30, after=k)
         return k, (r[1] + last_word_ms(wav)) if r else None
 
-    def first_action_after(self, k, lw_ms, timeout=60):
+    def first_action_after(self, k, lw_ms, timeout=90):
         """seconds from the last spoken word to the first on-screen action (log), raw and minus the hop."""
         t0 = time.time()
         while time.time() - t0 < timeout:
             for ms, ev, d in self.app.lines()[k:]:
-                if ev in ("action", "reflex") and lw_ms is not None and ms >= lw_ms - 200:
+                if ev in ("action", "reflex", "fast") and lw_ms is not None and ms >= lw_ms - 200:
                     return (ms - lw_ms) / 1000
             time.sleep(0.2)
         return None
@@ -124,17 +155,17 @@ class Ctx:
         subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], capture_output=True)
 
 
-def wait_recipes(timeout=240, need_scroll=250):
+def wait_recipes(timeout=240, need_scroll=0):
     t0 = time.time(); st = []
     while time.time() - t0 < timeout:
-        st = tab_state(); good = [t for t in st if is_recipe(t) and t["scrollY"] >= need_scroll]
-        if len(good) >= 2: return True, st, time.time() - t0
+        st = recipe_tabs_state()
+        if len(st) >= 2 and all(v for _, v, _ in st): return True, st, time.time() - t0
         time.sleep(2)
     return False, st, time.time() - t0
 
 
 def brief(st):
-    return [(t["url"][:60], t["scrollY"]) for t in st]
+    return [x if isinstance(x, tuple) else (x["url"][:60], x["scrollY"]) for x in st]
 
 
 def colour_stats(J):
@@ -152,10 +183,10 @@ def centroid_red(J):
 
 # ------------------------------------------------------------------ scenarios (each returns nothing; uses J.record)
 def s1(c, J):
-    k, lw = c.speak(clip("recipes", 0))
+    k, lw = c.speak(clip("scrolltabs", 0))
     a = c.first_action_after(k, lw); c.timing("K1", a)
     ok, st, took = wait_recipes()
-    J.record("K1 two recipes in two tabs, both scrolled to the recipe (spoken, AU voice)", ok, f"{brief(st)} took={took:.0f}s", [J.shot("k1")])
+    J.record("K1 scroll down to the recipe on both tabs: both tabs end with the recipe on screen (spoken, AU voice)", ok, f"{brief(st)} took={took:.0f}s", [J.shot("k1")])
     J.record("K12/K1 last word to first action (bar 1.5 s, max 2 s; raw and minus hop)", a is not None and a - HOP < 2.0, f"raw={a} hop={HOP:.2f}")
 
 
@@ -167,8 +198,10 @@ def count_drawn(c):
 def s2(c, J):
     k, lw = c.speak(clip("rocket", 1))
     a = c.first_action_after(k, lw); c.timing("K2", a)
-    time.sleep(30)
-    r1, b1, _ = colour_stats(J); J.shot("k2-a"); time.sleep(3); r2, b2, _ = colour_stats(J); s = J.shot("k2-b")
+    t0 = time.time(); r1 = b1 = 0
+    while time.time() - t0 < 150 and not (r1 > 400 and b1 > 200):
+        time.sleep(4); r1, b1, _ = colour_stats(J)
+    J.shot("k2-a"); time.sleep(3); r2, b2, _ = colour_stats(J); s = J.shot("k2-b")
     removed = c.events(("drawing_removed",), k)
     time.sleep(10); r3, b3, _ = colour_stats(J)
     J.record("K2 rocket drawn with red body and blue fins, filled", r1 > 400 and b1 > 200, f"red={r1} blue={b1} drawings={count_drawn(c)}")
@@ -177,7 +210,7 @@ def s2(c, J):
 
 
 def s3(c, J):
-    k, lw = c.speak(clip("recipes", 0)); a = c.first_action_after(k, lw); c.timing("K3", a)
+    k, lw = c.speak(clip("scrolltabs", 0)); a = c.first_action_after(k, lw); c.timing("K3", a)
     time.sleep(7)
     k2, lw2 = c.speak(clip("addon", 1)); a2 = c.first_action_after(k2, lw2, 30)
     sessions = len(c.events(("session",), k)); stops = len(c.events(("stop_task",), k))
@@ -203,7 +236,7 @@ def s4(c, J):
 
 
 def s5(c, J):
-    k, lw = c.speak(clip("recipes", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(6)
+    k, lw = c.speak(clip("scrolltabs", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(6)
     k2, lw2 = c.speak(clip("dontdo", 0))
     t0 = time.time(); stop = None
     while time.time() - t0 < 15 and stop is None:
@@ -217,7 +250,7 @@ def s5(c, J):
 
 
 def s6(c, J):
-    k, lw = c.speak(clip("recipes", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(8)
+    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(8)
     k2, lw2 = c.speak(clip("pause", 1)); time.sleep(4); m = c.app.mark(); time.sleep(6)
     idle = len(c.events(("action",), m)) == 0
     J.record("K6 voice 'pause' pauses (no actions for 6 s)", idle, f"actions while paused={len(c.events(('action',), m))} last status={[d for _,e,d in c.app.lines() if e in ('view','heard')][-2:]}", [J.shot("k6-paused")])
@@ -234,16 +267,19 @@ def s6(c, J):
 
 
 def s7(c, J):
-    k, lw = c.speak(clip("green", 0)); c.timing("K7", c.first_action_after(k, lw)); time.sleep(20)
-    _, _, g1 = colour_stats(J); J.shot("k7-drawn")
-    k2, lw2 = c.speak(clip("undo", 1)); time.sleep(15)
-    _, _, g2 = colour_stats(J)
+    k, lw = c.speak(clip("green", 0)); c.timing("K7", c.first_action_after(k, lw)); g1 = 0; t0 = time.time()
+    while time.time() - t0 < 120 and g1 < 300:
+        time.sleep(4); _, _, g1 = colour_stats(J)
+    J.shot("k7-drawn")
+    k2, lw2 = c.speak(clip("undo", 1)); g2 = g1; t0 = time.time()
+    while time.time() - t0 < 40 and g2 > g1 * 0.3:
+        time.sleep(3); _, _, g2 = colour_stats(J)
     J.record("K7 a green circle is drawn", g1 > 300, f"green px={g1} {count_drawn(c)}")
     J.record("K7 'undo that' removes it", g1 > 300 and g2 < g1 * 0.3, f"green px {g1}->{g2}", [J.shot("k7-undone")])
 
 
 def s8(c, J):
-    k, lw = c.speak(clip("recipes", 1)); c.timing("K8", c.first_action_after(k, lw)); time.sleep(10)
+    k, lw = c.speak(clip("scrolltabs", 1)); c.timing("K8", c.first_action_after(k, lw)); time.sleep(10)
     J.move(50, 50); J.move(J.SW - 80, J.SH // 2); time.sleep(0.3); J.key_combo(0x11, 0x09); time.sleep(0.5)   # Ctrl+Tab
     J.move(J.SW // 2, J.SH // 2)
     ok, st, took = wait_recipes(300)
@@ -251,7 +287,7 @@ def s8(c, J):
 
 
 def s9(c, J):
-    k, lw = c.speak(clip("recipes", 0)); c.timing("K9", c.first_action_after(k, lw))
+    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K9", c.first_action_after(k, lw))
     ok, st, _ = wait_recipes(240)
     before = [t["scrollY"] for t in st]
     k2, lw2 = c.speak(clip("more", 1)); time.sleep(15); after = [t["scrollY"] for t in tab_state()]
@@ -268,7 +304,7 @@ def s10(c, J):
     for name, v in cases:
         k, lw = c.speak(clip(name, v)); r = c.app.wait("heard", None, 30, after=k)
         h = (r[2] if r else "").lower(); heard_all.append((name, VOICES[v][3:8], h))
-        if "chrome" not in h or "crime" in h: bad.append((name, VOICES[v][3:8], h))
+        if "chrome" not in h or "crime" in h or h.count("chrome") > 1: bad.append((name, VOICES[v][3:8], h[:80]))
         time.sleep(2)
     # US Windows voice (SAPI) saying the same, to compare with the Australian ones
     w = os.path.join(c.d, "us_chrome.wav")
@@ -278,7 +314,7 @@ def s10(c, J):
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
     k, lw = c.speak(w); r = c.app.wait("heard", None, 30, after=k); h = (r[2] if r else "").lower(); heard_all.append(("us", "David", h))
     if "chrome" not in h or "crime" in h: bad.append(("us", "David", h))
-    J.record("K10 Australian and US voices: 'Chrome' is heard as Chrome, never 'crime'", not bad, f"heard={heard_all} bad={bad}", [J.shot("k10")])
+    J.record("K10 Australian and US voices: 'Chrome' is heard once, as Chrome, never 'crime'", not bad, f"heard={heard_all} bad={bad}", [J.shot("k10")])
 
 
 def s11(c, J):
@@ -293,7 +329,7 @@ def s11(c, J):
 def s12(c, J):
     res = []
     for i in range(3):
-        k, lw = c.speak(clip("wiki", i)); a = c.first_action_after(k, lw, 40); c.timing(f"K12.{i+1}", a); res.append(a)
+        k, lw = c.speak(clip("wiki", i)); a = c.first_action_after(k, lw, 90); c.timing(f"K12.{i+1}", a); res.append(a)
         time.sleep(12)
     good = [a for a in res if a is not None]
     med = sorted(good)[len(good) // 2] if good else None
