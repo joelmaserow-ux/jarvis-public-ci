@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use super::silero::Silero;
+
 pub const RATE: usize = 16_000;
 /// 30 ms.
 pub const FRAME: usize = 480;
@@ -14,10 +16,14 @@ pub const START_FRAMES: usize = 3;
 /// Jarvis 1.3.0: after about 210 ms of quiet the sentence so far is read once more at once (a "tail read"),
 /// so a complete command can act before the 540 ms close and the final pass.
 pub const TAIL_QUIET_FRAMES: usize = 7;
+/// With Silero deciding, quiet is a real end of speech (not a dip in loudness), so the tail read fires at ~150 ms.
+pub const SILERO_TAIL_QUIET_FRAMES: usize = 5;
 /// About 540 ms of quiet closes it.
 pub const END_SILENCE_FRAMES: usize = 18;
 /// A sentence is cut at 15 s.
 pub const MAX_FRAMES: usize = 15 * RATE / FRAME;
+pub const SILERO_START: f32 = 0.5;
+pub const SILERO_STAY: f32 = 0.35;
 pub const MIN_SPEECH_SECONDS: f64 = 0.35;
 
 pub fn rms(frame: &[f32]) -> f32 {
@@ -51,6 +57,9 @@ pub struct Endpointer {
     quiet_run: usize,
     talking: bool,
     last_rms: f32,
+    /// Jarvis 1.5.7: Silero decides speech vs not; None = the energy rule above (kill switch or load failure).
+    silero: Option<Silero>,
+    prob: f32,
 }
 
 impl Default for Endpointer {
@@ -69,7 +78,29 @@ impl Endpointer {
             quiet_run: 0,
             talking: false,
             last_rms: 0.0,
+            silero: None,
+            prob: 0.0,
         }
+    }
+
+    /// The engine's constructor: Silero unless JARVIS_ENERGY_VAD=1 or the model fails to load (then energy).
+    pub fn with_best_vad() -> Self {
+        let mut ep = Self::new();
+        if std::env::var("JARVIS_ENERGY_VAD").map(|v| v == "1").unwrap_or(false) {
+            return ep;
+        }
+        ep.silero = Silero::new();
+        ep
+    }
+
+    /// True when Silero (not the energy rule) is deciding.
+    pub fn uses_silero(&self) -> bool {
+        self.silero.is_some()
+    }
+
+    /// Quiet frames after which the tail read fires. Silero's "not speech" is trustworthy, so it may be sooner.
+    pub fn tail_frames(&self) -> usize {
+        if self.silero.is_some() { SILERO_TAIL_QUIET_FRAMES } else { TAIL_QUIET_FRAMES }
     }
 
     /// True while a sentence is open.
@@ -101,7 +132,18 @@ impl Endpointer {
     pub fn feed(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
         let level = rms(frame);
         self.last_rms = level;
-        let loud = level > (self.floor * 3.0).max(0.006);
+        let energy_loud = level > (self.floor * 3.0).max(0.006);
+        let talking_now = self.talking;
+        let loud = match self.silero.as_mut() {
+            Some(model) => {
+                if let Some(p) = model.push(frame) {
+                    self.prob = p;
+                }
+                // Hysteresis: 0.5 to start, 0.35 to stay.
+                self.prob > if talking_now { SILERO_STAY } else { SILERO_START }
+            }
+            None => energy_loud,
+        };
         if !self.talking {
             if !loud {
                 // Learn the room's noise level only while nobody is talking.
@@ -223,6 +265,71 @@ mod tests {
             assert!(ep.feed(&vec![0.002; FRAME]).is_none());
         }
         assert!(!ep.talking());
+    }
+
+    #[test]
+    fn silero_is_off_with_the_kill_switch_and_default_new_is_energy() {
+        assert!(!Endpointer::new().uses_silero());
+        assert_eq!(Endpointer::new().tail_frames(), TAIL_QUIET_FRAMES);
+        let on = Endpointer::with_best_vad();
+        assert_eq!(on.tail_frames(), if on.uses_silero() { SILERO_TAIL_QUIET_FRAMES } else { TAIL_QUIET_FRAMES });
+    }
+
+    #[test]
+    fn silero_ignores_a_steady_fan_that_energy_calls_speech() {
+        // Loud steady noise: energy VAD opens a sentence, Silero must not.
+        let mut noise = 12345u32;
+        let mut frames: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..200 {
+            frames.push(
+                (0..FRAME)
+                    .map(|_| {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((noise >> 8) as f32 / 8388608.0 - 1.0) * 0.08
+                    })
+                    .collect(),
+            );
+        }
+        let mut energy = Endpointer::new();
+        let mut silero = Endpointer::with_best_vad();
+        if !silero.uses_silero() {
+            return;
+        }
+        let (mut e_open, mut s_open) = (false, false);
+        for f in &frames {
+            let _ = energy.feed(f);
+            let _ = silero.feed(f);
+            e_open |= energy.talking();
+            s_open |= silero.talking();
+        }
+        assert!(e_open, "energy rule should be fooled by loud noise");
+        assert!(!s_open, "silero must not open a sentence on noise");
+    }
+
+    /// Run by hand: JARVIS_CLIPS=/path/to/clips cargo test -- --ignored --nocapture vad_compare
+    #[test]
+    #[ignore]
+    fn vad_compare() {
+        let dir = std::env::var("JARVIS_CLIPS").expect("JARVIS_CLIPS");
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+        names.sort();
+        for path in names {
+            let mut samples = vec![0.0f32; 8000];
+            samples.extend(super::super::wav::parse_16k_mono(&std::fs::read(&path).unwrap()).unwrap());
+            samples.extend(vec![0.0f32; 24000]);
+            let mut line = format!("{:44}", path.file_name().unwrap().to_string_lossy().chars().take(44).collect::<String>());
+            for (label, mut ep) in [("energy", Endpointer::new()), ("silero", Endpointer::with_best_vad())] {
+                let (mut start, mut tail, mut end, mut sentences) = (None, None, None, 0);
+                for (i, fr) in samples.chunks_exact(FRAME).enumerate() {
+                    let got = ep.feed(fr);
+                    if start.is_none() && ep.talking() { start = Some(i); }
+                    if tail.is_none() && ep.talking() && ep.quiet_frames() == ep.tail_frames() && ep.buffered_frames() >= 20 { tail = Some(i); }
+                    if got.is_some() { sentences += 1; end = Some(i); }
+                }
+                line += &format!(" | {label} start {:?} tail {:?} end {:?} n={sentences}", start.map(|v| v * 30), tail.map(|v| v * 30), end.map(|v| v * 30));
+            }
+            println!("{line}");
+        }
     }
 
     #[test]
