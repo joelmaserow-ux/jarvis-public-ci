@@ -26,22 +26,71 @@ use super::{
 use crate::audio::AudioBackend;
 
 /// Nudges whisper toward the words the router and the dismiss phrases expect.
-const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. \
-Next tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. \
-Scroll down. Dismiss Jarvis. You are dismissed.";
+/// Jarvis 1.5.1 (item 9, Australian accent): widened with Joel's failed phrases and the 1.5.1 commands; measured on 24
+/// Australian-accent clips (au-clips/asr-eval-19dec): base.en 24/24 exact with this hint vs 23/24 with the old one.
+const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. Next \
+tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. Scroll \
+down. Dismiss Jarvis. You are dismissed. Open Chrome and go to instagram.com. Open Google Chrome and \
+search YouTube. Open Discord, Slack, Teams, Zoom, Gmail, Claude, ChatGPT, Chrome, Firefox, \
+Photoshop, Canva, PowerPoint, OneNote, Calculator, File Explorer, Paint, Instagram, TikTok, \
+Facebook, Messenger, Xero, Google Docs, Google Sheets. Draw a rocket. Animate the rocket. Clear the \
+drawings. Scroll down to the recipe on both tabs. Do you understand the task? Resume. Pause. Follow \
+me on. Follow me off. Actually no, instead. After that, also. Chocolate cake recipe. Cookie recipe. \
+In each tab.";
 
 /// whisper.cpp wants at least one second of audio.
 const MIN_SAMPLES: usize = 17_600;
 
+/// 1.5.4 (Joel's Wispr test 19 Dec 2026: speech reads went 0.6 s -> 23 s once Chrome and Claude were busy): whisper used
+/// every core, so it fought Chrome and Claude for the CPU and its own worker threads waited on each other. Half the
+/// logical cores (2 to 4) leaves room for the rest of the PC; on the graphics chip (Vulkan) the CPU threads barely matter.
+/// OWNER: voice/engine.rs TEST: cargo test --lib threads_leave_room
+pub(crate) fn threads_for(logical: usize) -> i32 {
+    (logical / 2).clamp(2, 4) as i32
+}
+
 fn threads() -> i32 {
-    thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32
+    threads_for(thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// 1.5.4: Windows 11 slows down ("power throttles") a background app on a laptop: its threads go to the slow cores at low
+/// clock. Jarvis is always a background app (it never takes focus), so its speech reads got slower the moment Chrome was
+/// in front. Opt the whole process out of that, and run it a notch above normal so a busy Chrome cannot starve it.
+pub fn opt_out_of_background_throttling() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let ok = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let pri = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        crate::testhook::log_always("throttle_opt_out", format!("power={} priority={}", ok != 0, pri != 0));
+    }
 }
 
 fn load(model: &Path) -> Result<WhisperState, String> {
     let path = model.to_str().ok_or("model path is not valid UTF-8")?;
     let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
         .map_err(|e| format!("could not load speech model: {e}"))?;
-    ctx.create_state().map_err(|e| format!("could not start speech model: {e}"))
+    let state = ctx.create_state().map_err(|e| format!("could not start speech model: {e}"))?;
+    // 1.5.4: which chip reads speech (Vulkan graphics chip or CPU), so a laptop test record shows it.
+    crate::testhook::log_always(
+        "asr_backend",
+        format!("threads={} model={} (the chip is in the whisper_backend_init_gpu line of the app log)", threads(), model.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
+    );
+    Ok(state)
 }
 
 /// Encoder window for a clip: whisper's encoder always runs a 30 s window (1500 positions, 50 per
@@ -62,7 +111,42 @@ fn transcribe(state: &mut WhisperState, audio: &[f32]) -> Result<String, String>
 }
 
 /// The words and the highest no-speech probability of any segment.
+/// 1.5.1: set when a pause read (Tail) is queued; an interim read still running is stale, so it stops at once
+/// instead of holding the CPU while the reading that starts the task waits behind it.
+static TAIL_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FIX-CLASS stale-reading-after-final (1.5.2, Suite K5 run 50435408343: the same sentence was read 3 times, the third an
+/// interim AFTER its final, 2.5 s of CPU that the next words, "actually, don't do that", queued behind). Counts finished
+/// sentences; an interim read taken before the latest final is dropped, or stopped if already running.
+/// OWNER: voice/engine.rs TEST: cargo test --lib stale_reading
+static SENTENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 1.5.2 (K5: 5.8 s to read 1.1 s of audio while Chrome and Claude were busy finishing a task): the speech threads run
+/// above normal priority on Windows, so a stop said during a task is read in time. Audio capture is untouched.
+fn speech_thread_priority() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+pub(crate) fn stale_reading(taken_at: u64) -> bool {
+    taken_at < SENTENCES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn transcribe_with_doubt(state: &mut WhisperState, audio: &[f32]) -> Result<(String, f32), String> {
+    transcribe_inner(state, audio, false)
+}
+
+fn transcribe_interim(state: &mut WhisperState, audio: &[f32]) -> Result<(String, f32), String> {
+    transcribe_inner(state, audio, true)
+}
+
+fn transcribe_inner(state: &mut WhisperState, audio: &[f32], interim: bool) -> Result<(String, f32), String> {
+    if interim && TAIL_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("stale interim".into());
+    }
     let started = std::time::Instant::now();
     let mut samples = audio.to_vec();
     if samples.len() < MIN_SAMPLES {
@@ -83,13 +167,20 @@ fn transcribe_with_doubt(state: &mut WhisperState, audio: &[f32]) -> Result<(Str
     params.set_audio_ctx(audio_ctx_for(samples.len()));
     params.set_no_timestamps(true);
     params.set_temperature_inc(0.0);
+    if interim {
+        let taken_at = SENTENCES.load(std::sync::atomic::Ordering::SeqCst);
+        params.set_abort_callback_safe(move || TAIL_PENDING.load(std::sync::atomic::Ordering::SeqCst) || stale_reading(taken_at));
+    }
     // Jarvis 1.3.0: the fast and the accurate model never run at once. Both use every core, and on the real-voice
     // test two passes together took 4 s where one alone takes well under 1 s. The quick read is queued first
     // (210 ms of quiet against the final's 540 ms), so it goes first.
     static CPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let cpu = CPU.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = started.elapsed().as_millis();
     state.full(params, &samples).map_err(|e| e.to_string())?;
     drop(cpu);
+    // 1.5.1: the speech read is half of the last-word-to-action time on the runner; log it so a test shows which half.
+    crate::testhook::log_always("asr_ms", format!("{} wait={waited} audio={:.1}s", started.elapsed().as_millis(), samples.len() as f64 / 16_000.0));
     let mut text = String::new();
     let mut doubt = 0f32;
     for segment in state.as_iter() {
@@ -108,6 +199,31 @@ pub fn transcribe_samples(model: &Path, audio: &[f32]) -> Result<String, String>
     let text = transcribe(&mut state, audio);
     eprintln!("jarvis: {} | transcribe_ms={}", whisper_rs::print_system_info(), t.elapsed().as_millis());
     text
+}
+
+#[cfg(test)]
+mod stale_reading_tests {
+    use super::*;
+    #[test]
+    fn stale_reading_after_a_final_is_dropped() {
+        let before = SENTENCES.load(Ordering::SeqCst);
+        assert!(!stale_reading(before));
+        SENTENCES.fetch_add(1, Ordering::SeqCst);
+        assert!(stale_reading(before), "a reading taken before the final must be dropped");
+        assert!(!stale_reading(SENTENCES.load(Ordering::SeqCst)));
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::threads_for;
+    #[test]
+    fn threads_leave_room_for_chrome_and_claude() {
+        assert_eq!(threads_for(2), 2);
+        assert_eq!(threads_for(4), 2);
+        assert_eq!(threads_for(8), 4);
+        assert_eq!(threads_for(16), 4);
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +250,7 @@ impl Engine {
         audio: Arc<dyn AudioBackend>,
         events: mpsc::UnboundedSender<VoiceEvent>,
     ) -> Self {
+        opt_out_of_background_throttling();
         let (listen, listen_rx) = watch::channel(false);
         let (utterances, utterance_rx) = std_mpsc::channel::<Job>();
         let busy = Arc::new(AtomicBool::new(false));
@@ -149,9 +266,10 @@ impl Engine {
             .and_then(|m| Some(m.parent()?.join("ggml-tiny.en.bin")))
             .filter(|f| f.is_file() && Some(f) != model.as_ref());
         let interims = fast_model.map(|fast| {
-            let (tx, rx) = std_mpsc::channel::<Job>();
+            let (tx, rx) = std_mpsc::channel::<(u64, Job)>();
             let (sink, busy) = (events.clone(), busy.clone());
             let _ = thread::Builder::new().name("jarvis-stt-fast".into()).spawn(move || {
+                speech_thread_priority();
                 let Ok(mut state) = load(&fast) else {
                     return;
                 };
@@ -161,13 +279,18 @@ impl Engine {
                     while let Ok(more) = rx.try_recv() {
                         newest = more;
                     }
+                    let (taken_at, newest) = newest;
                     let (audio, tail) = match newest {
+                        // A pause read (Tail) is kept: it is the fast early start, quicker than the final.
+                        Job::Interim(_) if stale_reading(taken_at) => (None, false),
                         Job::Interim(audio) => (Some(audio), false),
                         Job::Tail(audio) => (Some(audio), true),
                         Job::Final(_) => (None, false),
                     };
+                    // Everything queued is drained: the job in hand is the newest, so nothing is pending any more.
+                    TAIL_PENDING.store(false, Ordering::SeqCst);
                     if let Some(audio) = audio
-                        && let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                        && let Ok((text, _)) = if tail { transcribe_with_doubt(&mut state, &audio) } else { transcribe_interim(&mut state, &audio) }
                         && !text.trim().is_empty()
                         && sink.send(if tail { VoiceEvent::Tail(text) } else { VoiceEvent::Partial(text) }).is_err()
                     {
@@ -179,6 +302,7 @@ impl Engine {
             tx
         });
         let spawned = thread::Builder::new().name("jarvis-stt".into()).spawn(move || {
+            speech_thread_priority();
             let Some(model) = model else {
                 let _ = sink.send(VoiceEvent::Unavailable(super::model::describe(None)));
                 return;
@@ -198,10 +322,12 @@ impl Engine {
                 while let Ok(more) = utterance_rx.try_recv() {
                     batch.push(more);
                 }
+                // The batch holds every queued reading, the Tail included: none is pending any more.
+                TAIL_PENDING.store(false, Ordering::SeqCst);
                 for job in coalesce(batch) {
                     match job {
                         Job::Interim(audio) => {
-                            if let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                            if let Ok((text, _)) = transcribe_interim(&mut state, &audio)
                                 && !text.trim().is_empty()
                                 && sink.send(VoiceEvent::Partial(text)).is_err()
                             {
@@ -253,7 +379,7 @@ async fn capture_loop(
     audio: Arc<dyn AudioBackend>,
     mut listen: watch::Receiver<bool>,
     utterances: std_mpsc::Sender<Job>,
-    interims: Option<std_mpsc::Sender<Job>>,
+    interims: Option<std_mpsc::Sender<(u64, Job)>>,
     events: mpsc::UnboundedSender<VoiceEvent>,
     busy: Arc<AtomicBool>,
 ) {
@@ -275,13 +401,13 @@ async fn session(
     audio: &Arc<dyn AudioBackend>,
     listen: &mut watch::Receiver<bool>,
     utterances: &std_mpsc::Sender<Job>,
-    interims: Option<&std_mpsc::Sender<Job>>,
+    interims: Option<&std_mpsc::Sender<(u64, Job)>>,
     events: &mpsc::UnboundedSender<VoiceEvent>,
     busy: &AtomicBool,
 ) -> bool {
     let mut stream = audio.capture_16k();
     let mut framer = Framer::default();
-    let mut endpointer = Endpointer::new();
+    let mut endpointer = Endpointer::with_best_vad();
     let mut pacer = Pacer::default();
     // Joel 18 Dec 2026: the pill said Listening while nothing he said did anything. When Windows blocks the
     // microphone (privacy setting) or the default input is a dead device, capture delivers exact zeros; a real
@@ -307,19 +433,24 @@ async fn session(
                     for frame in framer.push(&i16_to_f32(&pcm)) {
                         let was_talking = endpointer.talking();
                         if let Some(sentence) = endpointer.feed(&frame) {
+                            SENTENCES.fetch_add(1, Ordering::SeqCst);
                             let _ = utterances.send(Job::Final(sentence));
                         }
                         // Jarvis 1.3.0 tail read: the first ~210 ms pause in a sentence reads it at once, even while an
                         // older interim is still being read (the worker drops stale readings).
-                        let tail = endpointer.quiet_frames() == super::vad::TAIL_QUIET_FRAMES
-                            && endpointer.buffered_frames() >= 20;
-                        if (tail || pacer.due(endpointer.talking(), endpointer.buffered_frames(), busy.load(Ordering::SeqCst)))
+                        // 1.5.14: fires on the first of 210 ms energy quiet or Silero's tail point, once per pause.
+                        let tail = endpointer.tail_due();
+                        let hold = endpointer.hold_interims();
+                        if (tail || (!hold && pacer.due(endpointer.talking(), endpointer.buffered_frames(), busy.load(Ordering::SeqCst))))
                             && let Some(so_far) = endpointer.snapshot()
                         {
                             busy.store(true, Ordering::SeqCst);
+                            if tail {
+                                TAIL_PENDING.store(true, Ordering::SeqCst);
+                            }
                             let job = if tail { Job::Tail(so_far) } else { Job::Interim(so_far) };
                             match interims {
-                                Some(fast) => { let _ = fast.send(job); }
+                                Some(fast) => { let _ = fast.send((SENTENCES.load(Ordering::SeqCst), job)); }
                                 None => { let _ = utterances.send(job); }
                             }
                         }
