@@ -4,6 +4,7 @@
 mod anthropic;
 mod chat;
 mod cli;
+mod crop;
 pub use cli::find_claude;
 pub(super) mod media;
 pub(super) mod tools;
