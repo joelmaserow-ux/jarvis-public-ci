@@ -140,3 +140,24 @@ jobs:
         with: { path: res, pattern: 'k-*' }
       - name: Results page (job summary)
         run: python3 -I wintest/k_page.py res "${{ github.event.inputs.label }}" >> "$GITHUB_STEP_SUMMARY"
+
+  h:
+    # Suite H (FOUNDER-RULE jarvis-rust-updates-itself): this build, told it is 1.1.0, finds itself on a signed local feed,
+    # downloads, swaps when idle and restarts as the new version; a planted broken update rolls back.
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env: { PYTHONIOENCODING: utf-8 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@v4
+        with: { name: Jarvis-windows }
+      - name: Unpack
+        run: Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+      - name: Suite H
+        run: python wintest\selfupdate_test.py C:\jv\Jarvis Jarvis-windows.zip app-dummy out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: h, path: out }

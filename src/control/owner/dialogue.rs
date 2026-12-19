@@ -257,9 +257,7 @@ impl Owner {
             .capture
             .then(|| instant::parse(&text))
             .flatten();
-        let error = if matches!(self.status.state, Terminated | Paused | Reviewing)
-            && self.hold_until.is_none()
-        {
+        let error = if matches!(self.status.state, Terminated | Paused | Reviewing) {
             Some(ControlError::Blocked(self.status.state))
         } else if text.trim().is_empty() {
             Some(ControlError::InvalidRequest("Empty command".into()))
@@ -281,7 +279,7 @@ impl Owner {
         if (instant.is_none() || reflex_joins)
             && !self.instant_turn
             && instant::browser_chord(&text).is_none()
-            && (self.status.state == Running || self.hold_until.is_some())
+            && self.status.state == Running
             && let Some(brain) = self.dialogue.as_mut()
             && !brain.eof
             && !brain.input.is_closed()
@@ -311,6 +309,12 @@ impl Owner {
             self.listen();
         }
         let Some(update) = instant else {
+            self.task_text = Some(self.resuming.take().unwrap_or_else(|| text.clone()));
+            // Follow me OFF (Jarvis 1.5.1): tell Claude to use its own browser window and leave the screen alone.
+            let text = match crate::browser::mode_note() {
+                Some(note) => format!("{note}\n\n{text}"),
+                None => text,
+            };
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
@@ -631,6 +635,7 @@ impl Owner {
             // The recognizer owns the next utterance, even as the old turn ends.
             let microphone = self.speech.take();
             self.retire_generation();
+            self.task_text = None;
             self.speech = microphone;
         } else if self.instant_turn {
             self.status.generation_id += 1;

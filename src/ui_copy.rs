@@ -17,3 +17,13 @@ pub const FMT_AUTO_PROCEED: &str = "Doing it in {}s";
 pub const ERR_MISSING_ENV: &str = "Missing environment variable {} for profile '{}'. Set it in your shell or %USERPROFILE%\\.config\\jarvis\\env.";
 pub const ERR_DRIFT_CANCELLED: &str = "Screen changed before confirmation. Action cancelled for safety.";
 pub const ERR_MCP_BLOCKED: &str = "Action rejected: session is currently {}.";
+
+/// Follow me (Jarvis 1.5.1): on, Jarvis brings its windows to the front and the screen follows it.
+/// Off, it works in its own window in the background and leaves the screen to the person.
+pub const FOLLOW_ME_LABEL: &str = "Follow me: Jarvis brings its windows to the front";
+pub const FOLLOW_ME_ON: &str = "On";
+pub const FOLLOW_ME_OFF: &str = "Off";
+pub const FOLLOW_ME_MENU_ON: &str = "Follow me: on";
+pub const FOLLOW_ME_MENU_OFF: &str = "Follow me: off";
+pub const FOLLOW_ME_NOTE_ON: &str = "Follow me is on. Jarvis brings its windows to the front.";
+pub const FOLLOW_ME_NOTE_OFF: &str = "Follow me is off. Jarvis works in its own window and leaves your screen alone.";

@@ -26,9 +26,17 @@ use super::{
 use crate::audio::AudioBackend;
 
 /// Nudges whisper toward the words the router and the dismiss phrases expect.
-const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. \
-Next tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. \
-Scroll down. Dismiss Jarvis. You are dismissed.";
+/// Jarvis 1.5.1 (item 9, Australian accent): widened with Joel's failed phrases and the 1.5.1 commands; measured on 24
+/// Australian-accent clips (au-clips/asr-eval-19dec): base.en 24/24 exact with this hint vs 23/24 with the old one.
+const HINT: &str = "Jarvis. Open Claude. Open Claude Duet. Close tab. Close two tabs. Reopen the tabs. New tab. Next \
+tab. Open Chrome, Edge, Outlook, Excel, Word, Notepad, WhatsApp, Spotify. Go back. Refresh. Scroll \
+down. Dismiss Jarvis. You are dismissed. Open Chrome and go to instagram.com. Open Google Chrome and \
+search YouTube. Open Discord, Slack, Teams, Zoom, Gmail, Claude, ChatGPT, Chrome, Firefox, \
+Photoshop, Canva, PowerPoint, OneNote, Calculator, File Explorer, Paint, Instagram, TikTok, \
+Facebook, Messenger, Xero, Google Docs, Google Sheets. Draw a rocket. Animate the rocket. Clear the \
+drawings. Scroll down to the recipe on both tabs. Do you understand the task? Resume. Pause. Follow \
+me on. Follow me off. Actually no, instead. After that, also. Chocolate cake recipe. Cookie recipe. \
+In each tab.";
 
 /// whisper.cpp wants at least one second of audio.
 const MIN_SAMPLES: usize = 17_600;
@@ -62,7 +70,22 @@ fn transcribe(state: &mut WhisperState, audio: &[f32]) -> Result<String, String>
 }
 
 /// The words and the highest no-speech probability of any segment.
+/// 1.5.1: set when a pause read (Tail) is queued; an interim read still running is stale, so it stops at once
+/// instead of holding the CPU while the reading that starts the task waits behind it.
+static TAIL_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn transcribe_with_doubt(state: &mut WhisperState, audio: &[f32]) -> Result<(String, f32), String> {
+    transcribe_inner(state, audio, false)
+}
+
+fn transcribe_interim(state: &mut WhisperState, audio: &[f32]) -> Result<(String, f32), String> {
+    transcribe_inner(state, audio, true)
+}
+
+fn transcribe_inner(state: &mut WhisperState, audio: &[f32], interim: bool) -> Result<(String, f32), String> {
+    if interim && TAIL_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("stale interim".into());
+    }
     let started = std::time::Instant::now();
     let mut samples = audio.to_vec();
     if samples.len() < MIN_SAMPLES {
@@ -83,13 +106,19 @@ fn transcribe_with_doubt(state: &mut WhisperState, audio: &[f32]) -> Result<(Str
     params.set_audio_ctx(audio_ctx_for(samples.len()));
     params.set_no_timestamps(true);
     params.set_temperature_inc(0.0);
+    if interim {
+        params.set_abort_callback_safe(|| TAIL_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+    }
     // Jarvis 1.3.0: the fast and the accurate model never run at once. Both use every core, and on the real-voice
     // test two passes together took 4 s where one alone takes well under 1 s. The quick read is queued first
     // (210 ms of quiet against the final's 540 ms), so it goes first.
     static CPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let cpu = CPU.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = started.elapsed().as_millis();
     state.full(params, &samples).map_err(|e| e.to_string())?;
     drop(cpu);
+    // 1.5.1: the speech read is half of the last-word-to-action time on the runner; log it so a test shows which half.
+    crate::testhook::log_always("asr_ms", format!("{} wait={waited} audio={:.1}s", started.elapsed().as_millis(), samples.len() as f64 / 16_000.0));
     let mut text = String::new();
     let mut doubt = 0f32;
     for segment in state.as_iter() {
@@ -166,8 +195,10 @@ impl Engine {
                         Job::Tail(audio) => (Some(audio), true),
                         Job::Final(_) => (None, false),
                     };
+                    // Everything queued is drained: the job in hand is the newest, so nothing is pending any more.
+                    TAIL_PENDING.store(false, Ordering::SeqCst);
                     if let Some(audio) = audio
-                        && let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                        && let Ok((text, _)) = if tail { transcribe_with_doubt(&mut state, &audio) } else { transcribe_interim(&mut state, &audio) }
                         && !text.trim().is_empty()
                         && sink.send(if tail { VoiceEvent::Tail(text) } else { VoiceEvent::Partial(text) }).is_err()
                     {
@@ -198,10 +229,12 @@ impl Engine {
                 while let Ok(more) = utterance_rx.try_recv() {
                     batch.push(more);
                 }
+                // The batch holds every queued reading, the Tail included: none is pending any more.
+                TAIL_PENDING.store(false, Ordering::SeqCst);
                 for job in coalesce(batch) {
                     match job {
                         Job::Interim(audio) => {
-                            if let Ok((text, _)) = transcribe_with_doubt(&mut state, &audio)
+                            if let Ok((text, _)) = transcribe_interim(&mut state, &audio)
                                 && !text.trim().is_empty()
                                 && sink.send(VoiceEvent::Partial(text)).is_err()
                             {
@@ -317,6 +350,9 @@ async fn session(
                             && let Some(so_far) = endpointer.snapshot()
                         {
                             busy.store(true, Ordering::SeqCst);
+                            if tail {
+                                TAIL_PENDING.store(true, Ordering::SeqCst);
+                            }
                             let job = if tail { Job::Tail(so_far) } else { Job::Interim(so_far) };
                             match interims {
                                 Some(fast) => { let _ = fast.send(job); }

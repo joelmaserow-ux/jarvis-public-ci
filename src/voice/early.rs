@@ -55,6 +55,40 @@ pub fn stable_start(prev: &[Token], now: &[Token]) -> Option<Vec<Token>> {
 
 /// When the final sentence arrives after a task was started from `started`: what still has to be sent
 /// to that running task. `None`: nothing more. `Some(text)`: send this as a steer.
+/// FIX-CLASS final-reading-reruns-a-finished-task (7b5c0, 19 Dec 2026; real-voice CI run: 'MRBeast' then 'marbeast' made a
+/// second task open a different page after the first had already finished): two readings of the same words that differ
+/// by a letter or two (never a digit) are the same words. OWNER: voice/early.rs near TEST: cargo test --lib near_
+pub fn near(a: &str, b: &str) -> bool {
+    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+    if a == b {
+        return true;
+    }
+    if digits(a) != digits(b) {
+        return false;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    // The difference must sit in the last dozen letters (a name or address at the end), never in the verb at the start.
+    let same_start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if same_start + 12 < a.len().min(b.len()) {
+        return false;
+    }
+    let limit = (a.len().max(b.len()) / 12).max(2);
+    if a.len().abs_diff(b.len()) > limit {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut prev = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let cur = row[j];
+            row[j] = (prev + usize::from(a[i - 1] != b[j - 1])).min(row[j] + 1).min(row[j - 1] + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()] <= limit
+}
+
 pub fn rest_after(started: &[Token], final_text: &str) -> Option<String> {
     let all = tokens(final_text);
     if common_prefix(started, &all) == started.len() {
@@ -68,12 +102,15 @@ pub fn rest_after(started: &[Token], final_text: &str) -> Option<String> {
     for (i, token) in all.iter().enumerate() {
         joined.push_str(&token.key);
         if joined.len() >= said.len() {
-            if joined == said {
+            if near(&joined, &said) {
                 let rest = &all[i + 1..];
                 return (!rest.is_empty()).then(|| join(rest));
             }
             break;
         }
+    }
+    if near(&all.iter().map(|t| t.key.as_str()).collect::<String>(), &said) {
+        return None;
     }
     // Whisper changed its mind about the words already acted on: say so, in full.
     Some(format!("Correction, the full request is: {}", final_text.trim()))
@@ -82,6 +119,17 @@ pub fn rest_after(started: &[Token], final_text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_a_letter_or_two_is_the_same_word_but_never_a_number() {
+        assert!(near("openchromeandgotoinstagramcommrbeast", "openchromeandgotoinstagramcommarbeast"));
+        assert!(rest_after(&tokens("Open Chrome and go to instagram.com/MRBeast"), "Open Chrome and go to instagram.com/marbeast.").is_none());
+        // Planted: a different word, a different number, or an opposite verb is still a correction.
+        assert!(!near("closetab2nowplease", "closetab3nowplease"));
+        assert!(!near("sendittoalanandsaythanks", "sentittoalanandsaythanks"), "a changed verb at the start is a correction");
+        assert!(rest_after(&tokens("Open Chrome and go to youtube"), "Close Chrome and go to youtube").unwrap().starts_with("Correction"));
+        assert!(!near("scrollup", "scrolldown"));
+    }
 
     #[test]
     fn two_readings_that_agree_on_five_words_start_the_task_without_their_unsteady_tail() {
