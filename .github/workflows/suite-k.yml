@@ -16,11 +16,13 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 60
+    # 1.5.4: the Vulkan shader build nests deep folders; MSBuild fails past Windows' 260-char path limit (FTK1011) under D:\a\...\target
+    env: { CARGO_TARGET_DIR: 'C:\t' }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { shared-key: release-o2 }
+        with: { shared-key: release-o2v, workspaces: '. -> C:\t' }
       # 1.5.4: speech on the laptop's graphics chip (whisper-rs "vulkan" feature) needs the Vulkan SDK to build (same install as llama.cpp CI)
       - name: Install Vulkan SDK
         run: |
@@ -40,7 +42,7 @@ jobs:
           (Get-Item dist\Jarvis\ggml-tiny.en.bin).Length
       - name: Assemble the zip folder
         run: |
-          Copy-Item target\release\jarvis.exe dist\Jarvis\jarvis.exe
+          Copy-Item C:\t\release\jarvis.exe dist\Jarvis\jarvis.exe
           Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE dist\Jarvis\
           Copy-Item -Recurse THIRD_PARTY_LICENSES dist\Jarvis\THIRD_PARTY_LICENSES
           # 1.5.4: ship the Vulkan loader (Apache-2.0) so jarvis.exe starts on a PC with no graphics driver (speech then runs on the CPU)
