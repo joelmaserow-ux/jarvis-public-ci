@@ -98,12 +98,18 @@ struct Transcript {
     seq: u64,
     generation: Option<u64>,
     completed: usize,
+    /// Jarvis 1.5.0 (Joel 19 Dec 2026: results faster): the task ends when these actions have run, with no second
+    /// round trip to Claude, but only when every one executed cleanly.
+    finish_after: bool,
+    failed: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Reply {
     pub text: String,
     pub calls: BTreeMap<u64, Call>,
+    /// Jarvis 1.5.0: Claude marked these actions as completing the task (no look at the result needed).
+    pub finish: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -149,6 +155,9 @@ impl Transcript {
             .get(self.results.len())
             .filter(|call| call.id == id)
             .ok_or_else(|| ModelError::Protocol("Unexpected tool result".into()))?;
+        if !matches!(result["status"].as_str(), Some("executed" | "verified")) || ["Contradicted", "Uncertain"].iter().any(|bad| result["verdict"].to_string().contains(bad)) {
+            self.failed = true;
+        }
         let answer =
             json!({"type":"tool_result","tool_use_id":next.id,"content":result.to_string()});
         if self.results.len() + 1 < self.pending.len() {
@@ -326,6 +335,8 @@ impl Chat {
         prune_images(&mut history.messages);
         history.messages.extend(turn);
         history.messages.push(assistant);
+        history.finish_after = reply.finish && !published.is_empty();
+        history.failed = false;
         history.pending = published;
         history.results.clear();
         if !reply.text.is_empty() {
@@ -343,6 +354,10 @@ impl Brain for Chat {
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         let client = self.clone();
         output(ctx.clone(), move |events| async move {
+            // Jarvis 1.5.1: listening has begun, so the one warm Claude Code process is made ready now.
+            if let Some(cli) = &client.cli {
+                cli.prewarm();
+            }
             let session = client
                 .transcripts
                 .sessions
@@ -384,6 +399,20 @@ impl Brain for Chat {
                             continue;
                         };
                         let mut answers = answers;
+                        // FIX-CLASS task-waits-for-a-look-it-does-not-need (7b5c0, 19 Dec 2026; FOUNDER-RULE Joel 19 Dec 2026:
+                        // "results done faster"): a reply marked final ends here once its actions ran cleanly and nothing
+                        // new was said; any failure, or words added meanwhile, goes back to Claude as before.
+                        // OWNER: brain/chat.rs TEST: cargo test --lib final_
+                        if history.finish_after && !history.failed && steer.is_empty() {
+                            history.finish_after = false;
+                            history.pending.clear();
+                            history.results.clear();
+                            history.messages.extend(answers);
+                            history.completed = history.messages.len();
+                            events.emit(BrainEvent::Finished).await?;
+                            continue;
+                        }
+                        history.finish_after = false;
                         if !steer.is_empty() {
                             attach_text(&mut answers, &steer_note(&steer))?;
                             steer.clear();
@@ -451,5 +480,40 @@ mod steer_tests {
     fn each_screenshot_names_the_window_in_front() {
         let w = crate::desktop::WindowInfo { id: "1".into(), title: "#general - Discord".into(), app: Some("Discord.exe".into()), bounds: None };
         assert_eq!(front_window_note(&w), "Window in front now: #general - Discord (Discord.exe)");
+    }
+}
+
+#[cfg(test)]
+mod final_tests {
+    use super::*;
+
+    fn pending(t: &mut Transcript, ids: &[&str]) {
+        t.pending = ids.iter().map(|i| Call { id: (*i).into(), name: "key".into(), arguments: "{}".into() }).collect();
+    }
+
+    #[test]
+    fn final_clean_results_leave_the_task_free_to_end_and_a_failure_does_not() {
+        let mut t = Transcript::default();
+        pending(&mut t, &["a", "b"]);
+        assert!(t.tool_results("a".into(), json!({"status":"executed"})).unwrap().is_none());
+        assert!(t.tool_results("b".into(), json!({"status":"verified","verdict":"ok"})).unwrap().is_some());
+        assert!(!t.failed);
+        // Planted: one failed action means Claude must look again.
+        let mut bad = Transcript::default();
+        pending(&mut bad, &["a", "b"]);
+        bad.tool_results("a".into(), json!({"status":"failed","reason":"no window"})).unwrap();
+        bad.tool_results("b".into(), json!({"status":"executed"})).unwrap();
+        assert!(bad.failed);
+        let mut unsure = Transcript::default();
+        pending(&mut unsure, &["a"]);
+        unsure.tool_results("a".into(), json!({"status":"verified","verdict":{"Uncertain":{"reason":"page not loaded"}}})).unwrap();
+        assert!(unsure.failed, "an uncertain verification goes back to Claude");
+    }
+
+    #[test]
+    fn final_is_read_from_the_reply_only_when_claude_wrote_it() {
+        assert!(cli::parse_reply(r#"{"calls":[{"name":"stop","args":{}}],"say":"ok","final":true}"#).finish);
+        assert!(!cli::parse_reply(r#"{"calls":[{"name":"stop","args":{}}],"say":"ok"}"#).finish);
+        assert!(!cli::parse_reply("just words").finish);
     }
 }

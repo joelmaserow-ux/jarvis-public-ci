@@ -5,6 +5,7 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+pub mod art;
 mod boxmode;
 pub mod drawing;
 mod fake;
@@ -105,6 +106,8 @@ pub enum OverlayShape {
     Point { at: NormPoint },
     /// Plain text written anywhere on the screen (top-left corner at the point).
     Text { at: NormPoint, text: String },
+    /// Jarvis 1.5.0: a coloured, filled drawing made of parts, each with its own animation.
+    Art { parts: Vec<art::ArtPart> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
