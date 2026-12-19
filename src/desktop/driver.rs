@@ -11,6 +11,7 @@ use std::{
 };
 
 use super::*;
+use super::capture_thread;
 
 const HISTORY_LEN: usize = 16;
 
@@ -130,8 +131,24 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let frame = driver.capture(bounds)?;
-    let captured_at = Instant::now();
+    // 1.5.7: a look reads the capture thread's newest frame when there is one; any miss captures the old way.
+    let buffered = if request.monitor_id.is_none() && capture_thread::enabled() {
+        let buf = capture_thread::global();
+        let d = driver.clone();
+        buf.ensure_started(move || {
+            let b = CoordinateMapper::new(d.monitors().map_err(|e| e.to_string())?)
+                .and_then(|m| m.bounds(None))
+                .map_err(|e| e.to_string())?;
+            d.capture(b).map(|i| (b, i)).map_err(|e| e.to_string())
+        });
+        buf.take_fresh_default(bounds)
+    } else {
+        None
+    };
+    let (frame, captured_at) = match buffered {
+        Some(f) => ((*f.image).clone(), Instant::from_std(f.started)),
+        None => (driver.capture(bounds)?, Instant::now()),
+    };
     let active_window = driver.active_window()?;
     if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));
@@ -361,6 +378,7 @@ impl<D: Driver> DesktopBackend for D {
             };
             let result = action.run(observation_id, &primitive).await;
             action.armed = false;
+            capture_thread::global().note_input();
             if let Err(e) = result {
                 core.release(self)?;
                 return Err(e);
@@ -376,6 +394,15 @@ impl<D: Driver> DesktopBackend for D {
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         self.input_events()
+    }
+
+    fn foreground(&self) -> BoxFuture<'_, Result<Option<WindowInfo>, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || driver.active_window())
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
