@@ -84,6 +84,84 @@ impl Work {
         .await
     }
 
+    /// Jarvis 1.5.1 (Joel 19 Dec 2026: "When I move my mouse I don't want it to just stop working"): the person may
+    /// switch tabs or apps while Jarvis works. Before any click, drag, scroll or typing, check that the window Claude
+    /// looked at is still in front. If not, bring it back (Follow me ON) and carry on with the same coordinates, or
+    /// hand Claude a fresh screenshot instead of ever applying coordinates to the person's own window. Never waits
+    /// for the person to stop moving the mouse.
+    async fn keep_target_in_front(&mut self, before: &Observation) -> Result<Option<ResultMsg>, ControlError> {
+        let Some(want) = before.active_window.clone() else {
+            return Ok(None);
+        };
+        let Some(now) = self.wait(self.desktop.foreground()).await? else {
+            return Ok(None);
+        };
+        if now.id == want.id {
+            return Ok(None);
+        }
+        crate::testhook::log_always("foreground_changed", format!("{} -> {}", want.title, now.title));
+        let mut note = format!(
+            "You switched to \"{}\" while Jarvis was working, so this step was not done. Here is a fresh screenshot of what is in front now. Look again, then carry on with the same task.",
+            now.title
+        );
+        if crate::settings::follow_me() && !want.title.trim().is_empty() {
+            if self.wait(native::launch("focus_window", &want.title)).await.is_ok() {
+                self.wait(async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await?;
+                if let Some(front) = self.wait(self.desktop.foreground()).await?
+                    && front.id == want.id
+                {
+                    return Ok(None);
+                }
+            }
+            note = format!(
+                "Jarvis tried to bring \"{}\" back to the front but \"{}\" is still in front, so this step was not done. Here is a fresh screenshot. Look again, then carry on with the same task.",
+                want.title, now.title
+            );
+        }
+        self.last = None;
+        self.capture(self.capture_request.clone()).await?;
+        Ok(Some(ResultMsg::Failed(note)))
+    }
+
+    /// One browser tool in Jarvis's own window. The screenshot it returns becomes the observation Claude sees next.
+    async fn browser_tool(&mut self, tool: &str, target: &str) -> Result<ResultMsg, ControlError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+        let started_at = Instant::now();
+        let args: serde_json::Value = serde_json::from_str(target).unwrap_or_default();
+        let outcome = self
+            .wait(async { Ok::<_, ModelError>(crate::browser::run(tool, &args).await) })
+            .await?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(message) => return Ok(ResultMsg::Failed(message)),
+        };
+        let observation_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(png) = &outcome.png
+            && let Ok(frame) = image::load_from_memory(png)
+        {
+            let frame = frame.to_rgba8();
+            let bounds = crate::desktop::Rect { x: 0, y: 0, width: frame.width(), height: frame.height() };
+            self.last = Some(Observation {
+                observation_id,
+                captured_at: Instant::now(),
+                bounds,
+                frame: Arc::new(frame),
+                monitors: vec![crate::desktop::MonitorInfo { id: "jarvis-browser".into(), bounds, scale_factor: 1.0, primary: true }],
+                active_window: None,
+                pointer: None,
+            });
+        }
+        Ok(ResultMsg::Verified(Evidence {
+            observation_id,
+            verdict: Verdict::Confirmed { reason: outcome.said },
+            elapsed: started_at.elapsed(),
+        }))
+    }
+
     pub async fn execute(&mut self, update: Update) -> Result<ResultMsg, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled.into());
@@ -130,12 +208,28 @@ impl Work {
                 None,
             ));
         }
+        // Follow me OFF: Jarvis's own browser window, driven over DevTools. No screenshot of the person's screen,
+        // no SendInput, no focus change.
+        if let Update::SemanticAction { intent, target, .. } = &update
+            && crate::browser::is_tool(intent)
+        {
+            let (intent, target) = (intent.clone(), target.clone());
+            return self.browser_tool(&intent, &target).await;
+        }
         let before = self.before().await?;
         let id = before.observation_id;
         let started_at = Instant::now();
         let mut predicate = None;
         let mut grounded = false;
         let mut effect = String::new();
+        let physical = matches!(
+            &update,
+            Update::Ready(Action::Key { .. } | Action::Text(_) | Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. })
+        ) || matches!(&update, Update::SemanticAction { intent, .. }
+            if !matches!(intent.to_ascii_lowercase().as_str(), "open_url" | "launch_app" | "focus_window") && !crate::browser::is_tool(intent));
+        if physical && let Some(message) = self.keep_target_in_front(&before).await? {
+            return Ok(message);
+        }
         let receipt = match update {
             Update::SemanticAction {
                 intent,
