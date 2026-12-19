@@ -284,6 +284,9 @@ fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
     attach_parent_console();
     let cli = Cli::parse();
+    // 1.5.6: the real program waits for the screen to settle after an action; library tests keep the plain capture.
+    jarvis::desktop::stream::enable_settle();
+    jarvis::desktop::stream::enable_batch();
     // Joel 18 Dec 2026: a second copy (run.cmd started again) could not get Ctrl+Space and sat on top of the
     // first. One pill only: the newest start closes every other copy and takes over.
     #[cfg(target_os = "windows")]
