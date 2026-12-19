@@ -82,6 +82,20 @@ pub fn colour_by_name(name: &str) -> Option<[u8; 3]> {
         "white" => [255, 255, 255],
         "black" => [10, 10, 10],
         "grey" | "gray" => [150, 150, 150],
+        "gold" => [255, 200, 40],
+        "brown" => [140, 90, 50],
+        "silver" => [200, 205, 215],
+        "teal" => [30, 170, 160],
+        "navy" | "dark blue" => [25, 50, 140],
+        "magenta" => [220, 50, 200],
+        "lime" => [150, 230, 40],
+        "violet" => [140, 90, 230],
+        "dark red" | "maroon" => [140, 25, 35],
+        "dark green" => [20, 110, 50],
+        "beige" | "cream" => [240, 225, 190],
+        "red orange" | "red-orange" => [245, 90, 30],
+        "light grey" | "light gray" => [205, 205, 210],
+        "dark grey" | "dark gray" => [85, 85, 90],
         _ => return None,
     })
 }
@@ -267,6 +281,30 @@ pub fn layout(
             OverlayShape::Label { at, text } => {
                 let (x, y) = px(at);
                 (label_rect(x, y, text, workspace), vec![text.clone()])
+            }
+            OverlayShape::Art { parts } => {
+                // One box round every part, at the start and the end of any slide, so one X removes the whole drawing.
+                let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                for part in parts {
+                    let (mx, my) = match part.anim {
+                        super::art::Anim::Move { dx, dy, .. } => (dx, dy),
+                        _ => (0.0, 0.0),
+                    };
+                    let r = if part.kind == super::art::ArtKind::Disc { part.radius_px.clamp(1.0, 4000.0).ceil() as i32 + 4 } else { 6 };
+                    for q in &part.points {
+                        let (cx, cy) = px(q);
+                        let (ex, ey) = (cx + (mx * f64::from(bounds.width)) as i32, cy + (my * f64::from(bounds.height)) as i32);
+                        x0 = x0.min(cx.min(ex) - r);
+                        y0 = y0.min(cy.min(ey) - r);
+                        x1 = x1.max(cx.max(ex) + r);
+                        y1 = y1.max(cy.max(ey) + r);
+                    }
+                }
+                if x0 > x1 {
+                    (Rect { x: bounds.x, y: bounds.y, width: 1, height: 1 }, vec![])
+                } else {
+                    (Rect { x: x0, y: y0, width: (x1 - x0) as u32 + 1, height: (y1 - y0) as u32 + 1 }, vec![])
+                }
             }
             OverlayShape::Text { at, text } => {
                 let (x, y) = px(at);
