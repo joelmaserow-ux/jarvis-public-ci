@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "1.4.0"
+version = "1.5.20"
 edition = "2024"
 rust-version = "1.89"
 description = "Windows voice and vision desktop control agent powered by Claude"
@@ -34,7 +34,10 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 cpal = "0.18.2"
 # whisper.cpp, built by whisper-rs-sys (needs cmake and libclang on the build machine; CI installs both)
-whisper-rs = "0.16"
+# 1.5.4: Vulkan runs speech on the laptop's graphics chip (Intel/AMD/NVIDIA); with no usable chip whisper.cpp falls
+# back to the CPU by itself (ggml_backend_vk_reg catches every Vulkan error). CI installs the Vulkan SDK; the zip ships
+# vulkan-1.dll so the exe starts even on a PC without a graphics driver.
+whisper-rs = { version = "0.16", features = ["vulkan"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
