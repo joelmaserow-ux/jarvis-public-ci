@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 
 pub const DOMAIN: &[u8] = b"skydive-update-v1\n";
 /// Vantage update key, public half (same key pinned in the 0.3.x update.py).
-pub const UPDATE_PUB_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-pub const DEFAULT_URL: &str = "https://update.invalid/jarvis";
+pub const UPDATE_PUB_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const DEFAULT_URL: &str = "https://update.invalid/JJJJJJJJJJJJJJJJJJJJJJJJJJJJ";
 const MAX_APP_ZIP: u64 = 20 * 1024 * 1024;
 const MAX_RUST_ZIP: u64 = 600 * 1024 * 1024;
 pub const OLD_SUFFIX: &str = ".old-update";

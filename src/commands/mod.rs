@@ -111,6 +111,20 @@ static REOPEN: LazyLock<Regex> = LazyLock::new(|| {
 static OPEN_APP: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:open|launch|start|run|bring up|pull up|go to|switch to) (?:up )?(?:the |my )?(.+?)(?: app| application| program)?$")
 });
+// Jarvis 1.5.16 (Joel 19 Dec 2026 10:40pm yes to the local fast path): "scroll down to the recipe (on both tabs)"
+// is find-on-page done locally (Ctrl+F, the words, Enter, Esc), with no Claude round trip (K1 spent 2.2 s in Claude).
+static FIND_ON_PAGE: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:scroll|jump|skip|move)(?: (?:back )?(?:down|up))? to (?:the |a |where it says |where )?(?P<what>.+?)",
+        r"(?: (?:section|part|bit|heading))?(?: on (?P<both>both|the two|two|2|both of the|both the) (?:tabs|pages)(?: and (?:tabs|pages))?)?$"
+    ))
+});
+// Words that make a "scroll to ..." target a place, not text to find, or too vague to search for.
+static NOT_FINDABLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"\b(top|bottom|start|end|beginning|middle|it|that|this|there|here|and|then|tab|tabs|page|pages)\b")
+});
+pub const FIND_SAID: &str = "scrolled to ";
+
 static TYPE: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:type|write) (?:out )?(.+)$"));
 static AGAIN: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:again|do (?:it|that) again|one more(?: time)?|once more|repeat(?: that)?)$")
@@ -328,6 +342,19 @@ pub fn match_text(text: &str, ctx: &Context, now: Instant) -> Option<Fast> {
             return None; // "reopen outlook" etc.: Claude
         }
         return fast(vec![key("ctrl+shift+t", n)], said_tabs("reopened", n));
+    }
+    if let Some(m) = FIND_ON_PAGE.captures(&t) {
+        let what = m["what"].trim();
+        if !what.is_empty() && what.split(' ').count() <= 4 && !NOT_FINDABLE.is_match(what) {
+            let find = [key("ctrl+f", 1), FastAction::Type(what.to_string()), key("enter", 1), key("escape", 1)];
+            let mut actions = find.to_vec();
+            let both = m.name("both").is_some();
+            if both {
+                actions.push(key("ctrl+shift+tab", 1));
+                actions.extend(find);
+            }
+            return fast(actions, format!("{FIND_SAID}{what}{}", if both { " on both tabs" } else { "" }));
+        }
     }
     for (rx, f) in SIMPLE.iter() {
         if let Some(m) = rx.captures(&t) {
