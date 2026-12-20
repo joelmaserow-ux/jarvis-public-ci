@@ -10,6 +10,7 @@ pub mod interim;
 pub mod model;
 pub mod phrase;
 pub mod resample;
+pub mod silero;
 pub mod vad;
 pub mod wav;
 
