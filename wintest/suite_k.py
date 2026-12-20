@@ -107,13 +107,13 @@ class Ctx:
                                         "--remote-debugging-port=9222", "--remote-allow-origins=*", r"--user-data-dir=C:\chrome-k", "--new-window", "about:blank"])
         time.sleep(6)
         shim = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shim", "claude-shim.cmd"))
-        if os.environ.get("K_SCEN") in ("1", "3", "5", "6", "8", "9"):
+        if os.environ.get("K_SCEN") in ("1", "3", "5", "6", "8", "9", "15", "16"):
             serve_site(os.path.join(J.WORK, "site"))
             for f in ("cake.html", "cookies.html"):
                 subprocess.Popen([c, f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
             time.sleep(2)
         bg = os.environ.get("K_SCEN") in ("13", "14")   # K13/K14: started the way Windows login starts it (asleep, hidden)
-        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet"), **({"JARVIS_TEST_WAKE": "1"} if bg else {})}, in_shots=True)
+        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet"), **({"JARVIS_TEST_WAKE": "1"} if bg else {}), **EXTRA_ENV.get(os.environ.get("K_SCEN"), {})}, in_shots=True)
         if bg:
             self.app.wait("voice", "Ready", 120); time.sleep(2)
         else:
@@ -393,7 +393,86 @@ def s14(c, J):
     J.record("K14 saying 'Jarvis, ...' while asleep wakes Jarvis (pill on screen)", woke is not None and t_vis is not None, f"wake_word={woke} pill_visible_after={t_vis}s", [J.shot("k14")])
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14}
+# ---- Jarvis 1.6.24 (Joel 20 Dec 2026 picks 18, 19, 20, 31) ----
+POSTS = []   # what Jarvis sent to the stand-in for Alan's server (K16)
+PHONE = {"tasks": []}
+EXTRA_ENV = {"15": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k15-state"},
+             "16": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k16-state", "JARVIS_TEST_PHONE_URL": "http://127.0.0.1:8097/up", "JARVIS_TEST_SPEED_URL": "http://127.0.0.1:8097/up"},
+             "17": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k17-state", "JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"}}
+
+
+def serve_alan():
+    import http.server, threading
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            b = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+            POSTS.append(b)
+            out = {"ok": True}
+            if b.get("kind") == "phone":
+                out = {"tasks": PHONE["tasks"]}; PHONE["tasks"] = []
+            raw = json.dumps(out).encode(); self.send_response(200); self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        def log_message(self, *a): pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 8097), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+def s15(c, J):
+    """18: a task that went cleanly is remembered; the same words again replay its steps with no Claude turn."""
+    k, lw = c.speak(clip("findbutter", 0)); c.timing("K15", c.first_action_after(k, lw))
+    t0 = time.time()
+    while time.time() - t0 < 120 and not c.app.find("task_secs", None, after=k):
+        time.sleep(1)
+    first = c.app.find("task_secs", None, after=k)
+    time.sleep(4)
+    k2, lw2 = c.speak(clip("findbutter", 0))
+    rep = c.app.wait("replay", None, 30, after=k2)
+    done = c.app.wait("replay_done", None, 30, after=k2)
+    claude2 = [d for ms, ev, d in c.app.lines()[k2:] if ev == "claude"]
+    first_act = c.first_action_after(k2, lw2, timeout=20)
+    J.record("K15 the first 'find the word butter' task finishes and is timed", first is not None, f"task_secs={first}")
+    J.record("K15 saying it again replays the remembered steps (no Claude turn)", rep is not None and done is not None and "ok" in done[2] and not claude2,
+             f"replay={rep} done={done} claude after={claude2}", [J.shot("k15")])
+    J.record("K15 the replay's first action within 1.5 s of the last word", first_act is not None and first_act < 1.5, f"first action after last word = {first_act}")
+
+
+def s16(c, J):
+    """31: a task sent from his phone is picked up and run; 20: a task over 4 s is sent to Alan, a quick one is not."""
+    serve_alan()
+    PHONE["tasks"] = ["open a new tab"]
+    k = c.app.mark(); t0 = time.time(); got = None
+    while time.time() - t0 < 40 and got is None:
+        got = c.app.find("phone_task", None, after=k); time.sleep(0.5)
+    ran = c.app.wait("fast", None, 15, after=k) or c.app.wait("claude", None, 15, after=k)
+    J.record("K16 a task from his phone is picked up within 25 s", got is not None and time.time() - t0 < 40, f"phone_task={got}")
+    J.record("K16 the phone task runs", ran is not None, f"ran={ran}", [J.shot("k16-phone")])
+    time.sleep(5)
+    k2, lw2 = c.speak(clip("findbutter", 0))
+    t1 = time.time(); sec = None
+    while time.time() - t1 < 120 and sec is None:
+        sec = c.app.find("task_secs", None, after=k2); time.sleep(1)
+    time.sleep(3)
+    took = float(sec[2].split()[0]) if sec else None
+    speed = [p for p in POSTS if p.get("kind") == "speed"]
+    if took is not None and took > 4:
+        J.record("K16 a task over 4 s is sent to Alan with its time", len(speed) == 1 and abs(speed[0]["speed"]["secs"] - took) < 0.2, f"took={took} posts={speed}")
+    else:
+        J.record("K16 a task under 4 s is NOT sent to Alan", not speed, f"took={took} posts={speed}")
+
+
+def s17(c, J):
+    """19: 'watch me', the person clicks, 'that's it', 'remember this as the butter thing' saves it as a routine."""
+    k, _ = c.speak(clip("watchme", 0)); st = c.app.wait("watch", "start", 20, after=k)
+    time.sleep(1.5)
+    J.click(J.SW // 3, J.SH // 3); time.sleep(0.8); J.click(J.SW // 2, J.SH // 2); time.sleep(1.5)
+    k2, _ = c.speak(clip("thatsit", 0)); dn = c.app.wait("watch", "done", 20, after=k2)
+    k3, _ = c.speak(clip("savebutter", 0)); sv = c.app.wait("watch", "saved", 20, after=k3)
+    n = int(dn[2].split()[1]) if dn else 0
+    J.record("K17 'watch me' starts watching", st is not None, f"watch={st}")
+    J.record("K17 'that's it' ends it with the clicks seen", dn is not None and n >= 2, f"done={dn}")
+    J.record("K17 'remember this as the butter thing' saves what was shown", sv is not None and "butter thing" in sv[2], f"saved={sv}", [J.shot("k17")])
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17}
 
 
 def run(Jmod):
