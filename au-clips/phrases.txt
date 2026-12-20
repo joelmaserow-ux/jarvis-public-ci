@@ -10,3 +10,4 @@ jarvis_add_after|Jarvis, after that, also close the other tab.
 jarvis_open_claude|Jarvis, open Claude.
 jarvis_close_two|Jarvis, close two tabs.
 jarvis_new_tab|Jarvis, new tab.
+k_weather|Draw today's weather.

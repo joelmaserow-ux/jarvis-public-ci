@@ -207,6 +207,23 @@ def s2(c, J):
     J.record("K2 rocket drawn with red body and blue fins, filled", r1 > 400 and b1 > 200, f"red={r1} blue={b1} drawings={count_drawn(c)}")
     J.record("K2 the rocket moves (animated launch)", abs(r2 - r1) > 40 or abs(b2 - b1) > 40 or len(c.events(("drawings", "action"), k)) > 6, f"red {r1}->{r2} blue {b1}->{b2}", [s])
     J.record("K2 the drawing is still there afterwards (no removal, colours present 10 s later)", not removed and r3 + b3 > 300, f"removed={len(removed)} red={r3} blue={b3}")
+    # 1.6.5 (Joel 20 Dec 2026: drawing speed, bar 1.5 s, 2 s max): last word to the first part of the drawing on screen
+    # (a streamed preview part, or the finished drawing if no preview came).
+    first = [ms for ms, ev, d in c.events(("svg_preview_shown", "svg_draw"), k) if lw is not None and ms >= lw - 200]
+    fs = None if not first or lw is None else round((min(first) - lw) / 1000, 2)
+    TIMES.append({"scenario": "K2-first-shape", "last_word_to_first_shape_s": fs})
+    full = [ms for ms, ev, d in c.events(("svg_draw",), k)]
+    J.record("K2 first part of the rocket on screen within 2 s of the last word", fs is not None and fs <= 2.0,
+             f"first shape after last word = {fs}; previews={len(c.events(('svg_preview_shown',), k))}; full drawing at {None if not full or lw is None else round((full[0] - lw) / 1000, 2)}")
+    # 1.6.5 (Joel 20 Dec 2026 laptop test: "draw today's weather" came back "garbled twice" three times): it draws.
+    k3, lw3 = c.speak(clip("weather", 0)); t0 = time.time(); drawn = []
+    while time.time() - t0 < 60 and not drawn:
+        time.sleep(2); drawn = c.events(("svg_draw",), k3)
+    garbled = [d for ms, ev, d in c.app.lines()[k3:] if "garbled" in str(d).lower()]
+    ws = None if not drawn or lw3 is None else round((drawn[0][0] - lw3) / 1000, 2)
+    TIMES.append({"scenario": "K2-weather", "last_word_to_drawing_s": ws})
+    J.record("K2 'draw today's weather' draws it, never 'garbled'", bool(drawn) and not garbled,
+             f"drawn={drawn[0][2] if drawn else None} after {ws} s; garbled lines={len(garbled)}", [J.shot("k2-weather")])
 
 
 def s3(c, J):
