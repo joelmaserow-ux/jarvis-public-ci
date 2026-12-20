@@ -94,6 +94,14 @@ impl Win32Desktop {
             height: 1,
         })
         .map_err(|error| DesktopError::Unavailable(error.to_string()))?;
+        // 1.5.33 (Joel 20 Dec 2026 11:39am: "I want the mouse to always be on screen when Jarvis is open"): Jarvis's
+        // own pointer starts in the middle of the main screen, so its ring shows from the moment Jarvis opens.
+        if input::own_pointer().is_none()
+            && let Ok(monitors) = desktop.monitors()
+            && let Some(m) = monitors.iter().find(|m| m.primary).or(monitors.first())
+        {
+            let _ = input::move_to(m.bounds.x + m.bounds.width as i32 / 2, m.bounds.y + m.bounds.height as i32 / 2);
+        }
         Ok(desktop)
     }
 }

@@ -11,6 +11,7 @@ use std::{
 };
 
 use super::*;
+use super::capture_thread;
 
 const HISTORY_LEN: usize = 16;
 
@@ -35,7 +36,7 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     /// How long physical steps take. Only the real Windows driver follows the person's action speed;
     /// fakes run flat out.
     fn pace(&self) -> crate::settings::Pace {
-        crate::settings::ActionSpeed::Fast.pace()
+        crate::settings::Pace { glide: std::time::Duration::ZERO, per_char: std::time::Duration::ZERO }
     }
 }
 
@@ -130,8 +131,24 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let frame = driver.capture(bounds)?;
-    let captured_at = Instant::now();
+    // 1.5.7: a look reads the capture thread's newest frame when there is one; any miss captures the old way.
+    let buffered = if request.monitor_id.is_none() && capture_thread::enabled() {
+        let buf = capture_thread::global();
+        let d = driver.clone();
+        buf.ensure_started(move || {
+            let b = CoordinateMapper::new(d.monitors().map_err(|e| e.to_string())?)
+                .and_then(|m| m.bounds(None))
+                .map_err(|e| e.to_string())?;
+            d.capture(b).map(|i| (b, i)).map_err(|e| e.to_string())
+        });
+        buf.take_fresh_default(bounds)
+    } else {
+        None
+    };
+    let (frame, captured_at) = match buffered {
+        Some(f) => ((*f.image).clone(), Instant::from_std(f.started)),
+        None => (driver.capture(bounds)?, Instant::now()),
+    };
     let active_window = driver.active_window()?;
     if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));
@@ -231,21 +248,29 @@ impl<D: Driver> Action<'_, D> {
         self.driver.move_to(point.0, point.1)
     }
 
-    /// Move the pointer to `to`, gliding there over the action speed's time (a jump when that is zero).
+    /// Move the pointer to `to` along a human hand's path: a slight curve, quick start, slow landing (minimum-jerk),
+    /// over a time that grows with the distance (a jump when the pace's glide is zero).
+    /// Jarvis 1.5.32 (Joel 20 Dec 2026 11:29am: "I want to be able to see the mouse move just like a human would. It's
+    /// not like a straight line that it shoots across ... It can move super fast of course but ... as if someone was
+    /// actually moving a physical mouse super fast"). Steps are placed by elapsed time, so a coarse Windows timer
+    /// never stretches the move. OWNER: desktop/driver.rs TEST: cargo test --lib human_path
     async fn glide(&self, to: (i32, i32)) -> Result<(), DesktopError> {
-        let glide = self.driver.pace().glide;
+        let max = self.driver.pace().glide;
         let started = std::time::Instant::now();
-        let from = if glide.is_zero() { None } else { self.driver.pointer()?.map(|p| (p.0, p.1)) };
+        let from = if max.is_zero() { None } else { self.driver.pointer()?.map(|p| (p.0, p.1)) };
         if let Some(from) = from {
-            let steps = (glide.as_millis() / 15).clamp(1, 60) as i64;
-            for i in 1..steps {
+            let total = human_glide_time(from, to, max);
+            loop {
                 tokio::select! {
                     _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
                     _ = self.interrupted.cancelled() => return Err(DesktopError::Cancelled),
-                    _ = tokio::time::sleep(glide / steps as u32) => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(8)) => {}
                 }
-                let at = |a: i32, b: i32| (i64::from(a) + (i64::from(b) - i64::from(a)) * i / steps) as i32;
-                self.motion((at(from.0, to.0), at(from.1, to.1)))?;
+                let t = started.elapsed().as_secs_f64() / total.as_secs_f64().max(1e-3);
+                if t >= 1.0 {
+                    break;
+                }
+                self.motion(human_point(from, to, t))?;
             }
         }
         self.motion(to)?;
@@ -361,6 +386,7 @@ impl<D: Driver> DesktopBackend for D {
             };
             let result = action.run(observation_id, &primitive).await;
             action.armed = false;
+            capture_thread::global().note_input();
             if let Err(e) = result {
                 core.release(self)?;
                 return Err(e);
@@ -378,6 +404,15 @@ impl<D: Driver> DesktopBackend for D {
         self.input_events()
     }
 
+    fn foreground(&self) -> BoxFuture<'_, Result<Option<WindowInfo>, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || driver.active_window())
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
         Box::pin(async move {
             std::mem::take(&mut *self.core().interrupt.lock().unwrap()).cancel();
@@ -391,5 +426,57 @@ impl<D: Driver> DesktopBackend for D {
 
     fn capture_backend(&self) -> Option<&'static str> {
         Driver::capture_backend(self)
+    }
+}
+
+/// How long a quick human flick to a target takes: longer for longer moves, never more than the pace's glide.
+pub(crate) fn human_glide_time(from: (i32, i32), to: (i32, i32), max: std::time::Duration) -> std::time::Duration {
+    let dist = (f64::from(to.0 - from.0)).hypot(f64::from(to.1 - from.1));
+    if dist < 2.0 {
+        return std::time::Duration::ZERO;
+    }
+    let ms = (60.0 + dist * 0.07).min(max.as_millis() as f64).max(40.0_f64.min(max.as_millis() as f64));
+    std::time::Duration::from_millis(ms as u64)
+}
+
+/// Where a hand-moved pointer is at fraction `t` (0..1) of a move: minimum-jerk speed (fast middle, soft landing)
+/// on a gentle arc bowed to one side, up to 8% of the distance (at most 60 px), ending exactly on the target.
+pub(crate) fn human_point(from: (i32, i32), to: (i32, i32), t: f64) -> (i32, i32) {
+    let t = t.clamp(0.0, 1.0);
+    let s = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
+    let (dx, dy) = (f64::from(to.0 - from.0), f64::from(to.1 - from.1));
+    let dist = dx.hypot(dy);
+    // Bow to the side a right hand naturally curves: clockwise for moves left-to-right, the other way back.
+    let side = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let bend = (dist * 0.08).min(60.0) * (std::f64::consts::PI * s).sin() * side;
+    let (nx, ny) = if dist > 0.0 { (-dy / dist, dx / dist) } else { (0.0, 0.0) };
+    (
+        (f64::from(from.0) + dx * s + nx * bend).round() as i32,
+        (f64::from(from.1) + dy * s + ny * bend).round() as i32,
+    )
+}
+
+#[cfg(test)]
+mod human_tests {
+    use super::*;
+    #[test]
+    fn human_path_curves_eases_and_lands_on_target() {
+        use std::time::Duration;
+        let (a, b) = ((100, 500), (1100, 500));
+        assert_eq!(human_point(a, b, 0.0), a);
+        assert_eq!(human_point(a, b, 1.0), b);
+        // curved: the middle is off the straight line, but by no more than 60 px
+        let mid = human_point(a, b, 0.5);
+        assert!((mid.1 - 500).abs() >= 20 && (mid.1 - 500).abs() <= 60, "{mid:?}");
+        // eased: the first and last tenth cover far less ground than the middle tenth
+        let x = |t| human_point(a, b, t).0;
+        assert!(x(0.1) - x(0.0) < (x(0.55) - x(0.45)) / 2);
+        assert!(x(1.0) - x(0.9) < (x(0.55) - x(0.45)) / 2);
+        // quick: a full-screen move stays within the cap, a short one is quicker
+        let cap = Duration::from_millis(170);
+        assert_eq!(human_glide_time((0, 0), (1920, 1080), cap), cap);
+        assert!(human_glide_time((0, 0), (200, 0), cap) < Duration::from_millis(90));
+        assert_eq!(human_glide_time((5, 5), (5, 5), cap), Duration::ZERO);
+        assert_eq!(human_glide_time((0, 0), (900, 0), Duration::ZERO), Duration::ZERO);
     }
 }
