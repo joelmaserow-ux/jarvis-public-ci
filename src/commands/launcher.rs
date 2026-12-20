@@ -69,7 +69,30 @@ pub fn best_match<'a>(query: &str, names: &'a [String], cutoff: f64) -> Option<&
 }
 
 #[cfg(target_os = "windows")]
-pub use windows::launch;
+pub use windows::{launch, resolve, warm};
+
+/// Jarvis 1.5.32 (Joel 20 Dec 2026 11:29am: "I told it to open WhatsApp and it went to the website not the app ...
+/// even though the app was in the taskbar"): no installed apps off Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn resolve(_name: &str, _exact: bool, _wait: bool) -> Option<(String, std::ffi::OsString)> {
+    None
+}
+#[cfg(not(target_os = "windows"))]
+pub fn warm() {}
+
+/// The exact installed-app name for a spoken name ("whatsapp" -> "WhatsApp"): same letters and words only, so
+/// "open youtube" never starts a "YouTube Music" app.
+pub fn exact_match<'a>(query: &str, names: &'a [String]) -> Option<&'a String> {
+    let q = normalise(query);
+    let q2 = q.replace(' ', "");
+    if q.is_empty() {
+        return None;
+    }
+    names.iter().find(|n| {
+        let nn = normalise(n);
+        nn == q || nn.replace(' ', "") == q2
+    })
+}
 
 #[cfg(target_os = "windows")]
 mod windows {
@@ -81,7 +104,41 @@ mod windows {
         process::{Command, Stdio},
     };
 
-    use super::best_match;
+    use super::{best_match, exact_match};
+    use std::ffi::OsString;
+    use std::sync::OnceLock;
+
+    /// Installed apps (Start-menu shortcuts first, then Store apps), read once in the background at start-up:
+    /// Get-StartApps takes 1-2 s, which must never sit inside an "open WhatsApp".
+    static INSTALLED: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
+
+    fn installed() -> &'static [(String, OsString)] {
+        INSTALLED.get_or_init(|| {
+            let mut all: Vec<(String, OsString)> =
+                shortcuts().into_iter().map(|(n, p)| (n, p.into_os_string())).collect();
+            for (n, id) in start_apps() {
+                if !all.iter().any(|(m, _)| m.eq_ignore_ascii_case(&n)) {
+                    all.push((n, OsString::from(format!("shell:AppsFolder\\{id}"))));
+                }
+            }
+            all
+        })
+    }
+
+    pub fn warm() {
+        let _ = std::thread::Builder::new().name("apps-warm".into()).spawn(|| {
+            let _ = installed();
+        });
+    }
+
+    /// The installed app for a name and what explorer.exe opens for it. `exact` = same words only;
+    /// `wait` = false answers None while the list is still loading (the instant path never waits).
+    pub fn resolve(name: &str, exact: bool, wait: bool) -> Option<(String, OsString)> {
+        let list = if wait { installed() } else { INSTALLED.get()?.as_slice() };
+        let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
+        let hit = if exact { exact_match(name, &names) } else { best_match(name, &names, 0.6) }?;
+        list.iter().find(|(n, _)| n == hit).cloned()
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -157,6 +214,10 @@ mod windows {
 
     /// Returns a plain sentence saying what was opened, or an error when no app matches.
     pub fn launch(name: &str) -> Result<String, String> {
+        if let Some((hit, target)) = resolve(name, false, true) {
+            open(&target)?;
+            return Ok(format!("opened '{hit}'"));
+        }
         let links = shortcuts();
         let names: Vec<String> = links.keys().cloned().collect();
         if let Some(hit) = best_match(name, &names, 0.6) {
