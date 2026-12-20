@@ -496,7 +496,38 @@ def s18(c, J):
     J.record("K18 it never pulls his app out of the front", "Notepad" in f1 or f1 == f0, f"front before={f0!r} after={f1!r}")
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18}
+def s19(c, J):
+    """A2279 (Joel 21 Dec 2026, see-through drawing window): 'show me where to click ...' draws boxes/arrows/labels on a
+    click-through layer instead of acting, the drawing fades after a few seconds, and the mouse is never blocked."""
+    import ctypes
+    from ctypes import wintypes as wt
+    u32 = ctypes.windll.user32
+    pt0 = wt.POINT(); u32.GetCursorPos(ctypes.byref(pt0))
+    k, lw = c.speak(clip("showme", 0)); sm = c.app.wait("showme", None, 20, after=k)
+    t0 = time.time(); dr = []
+    while time.time() - t0 < 90 and not dr:
+        time.sleep(1.5); dr = [d for ms, ev, d in c.events(("drawings",), k) if "count=0" not in d]
+    time.sleep(1.0)
+    shot = J.shot("k19-drawn")
+    hwnd = u32.FindWindowW("Jarvis.Layer", "Jarvis drawings")
+    ex = u32.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF if hwnd else 0
+    probe = wt.POINT(J.SW // 2, J.SH // 2)
+    under = u32.WindowFromPoint(probe)
+    acted = [d for ms, ev, d in c.events(("action",), k) if any(w in d for w in ("Click", "Key", "Text", "Scroll", "Drag", "Move"))]
+    pt1 = wt.POINT(); u32.GetCursorPos(ctypes.byref(pt1))
+    fade = c.app.wait("showme_fade", None, 25, after=k)
+    time.sleep(1.5)
+    after = [d for ms, ev, d in c.events(("drawings",), k)]
+    J.shot("k19-faded")
+    J.record("K19 'show me where to click' is read as show-me", sm is not None, f"showme={sm}")
+    J.record("K19 it draws shapes on the screen (box, arrow or label)", bool(dr), f"drawings={dr[-1] if dr else None}", [shot])
+    J.record("K19 the drawing layer is click-through (WS_EX_TRANSPARENT + layered)", bool(hwnd) and bool(ex & 0x20) and bool(ex & 0x80000), f"hwnd={hwnd} exstyle={hex(ex)}")
+    J.record("K19 a click at the middle of the screen lands on the app underneath, not the layer", bool(under) and under != hwnd, f"window at centre={under} layer={hwnd}")
+    J.record("K19 it only draws: no click, key, scroll, drag or typing, and the mouse never moved", not acted and abs(pt1.x - pt0.x) < 3 and abs(pt1.y - pt0.y) < 3, f"acted={acted[:3]} cursor {pt0.x},{pt0.y}->{pt1.x},{pt1.y}")
+    J.record("K19 the drawing fades by itself after a few seconds", fade is not None and bool(after) and "count=0" in after[-1], f"fade={fade} last drawings={after[-1] if after else None}")
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19}
 
 
 def run(Jmod):
