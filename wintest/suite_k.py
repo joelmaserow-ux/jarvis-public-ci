@@ -472,7 +472,31 @@ def s17(c, J):
     J.record("K17 'remember this as the butter thing' saves what was shown", sv is not None and "butter thing" in sv[2], f"saved={sv}", [J.shot("k17")])
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17}
+def s18(c, J):
+    """21 (Joel 20 Dec 11:14pm): a long web job starts in Jarvis's own Chrome window where he can see it, keeps going
+    after he switches to another app, and the pill says where it is working; it never pulls focus back."""
+    import ctypes, subprocess
+    k, lw = c.speak(clip("research", 0))
+    bg = c.app.wait("background", None, 20, after=k)
+    w1 = c.app.wait("working_in", None, 90, after=k)
+    np = subprocess.Popen(["notepad.exe"]); time.sleep(3)
+    buf = ctypes.create_unicode_buffer(256)
+    def front():
+        ctypes.windll.user32.GetWindowTextW(ctypes.windll.user32.GetForegroundWindow(), buf, 256); return buf.value
+    f0 = front(); m = c.app.mark(); t0 = time.time(); more = None; done = None
+    while time.time() - t0 < 120 and not done:
+        more = more or c.app.find("working_in", None, after=m); done = c.app.find("task_secs", None, after=m) or c.app.find("session", "Terminated", after=m)
+        time.sleep(1)
+    f1 = front()
+    try: np.kill()
+    except Exception: pass
+    J.record("K18 a long web job goes to Jarvis's own Chrome window", bg is not None, f"background={bg}")
+    J.record("K18 the pill says where it is working", w1 is not None and "Working in Chrome" in w1[2], f"working_in={w1}", [J.shot("k18")])
+    J.record("K18 it keeps working after he switches to another app", more is not None or (done is not None and "task_secs" in str(done)), f"after switch: working_in={more} done={done}")
+    J.record("K18 it never pulls his app out of the front", "Notepad" in f1 or f1 == f0, f"front before={f0!r} after={f1!r}")
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18}
 
 
 def run(Jmod):
