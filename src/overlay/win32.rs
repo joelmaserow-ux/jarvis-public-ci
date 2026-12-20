@@ -18,8 +18,8 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetFocus, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
-                SetCapture, SetFocus, UnregisterHotKey, VK_LBUTTON, VK_SPACE,
+                GetAsyncKeyState, GetFocus, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
+                SetCapture, SetFocus, UnregisterHotKey, VK_LBUTTON, VK_SPACE, keybd_event,
             },
             WindowsAndMessaging::*,
         },
@@ -47,12 +47,39 @@ const SURFACE_DRAW: isize = 4;
 const SURFACE_X: isize = 5;
 /// The click-through companion pointer layer (ring, trail, click pulse). Never a scene shape.
 const SURFACE_FX: isize = 6;
+/// 1.6.20: the four click-through edge-glow strips (listening / working).
+const SURFACE_EDGE: isize = 7;
 
 /// Ctrl+Space. WM_HOTKEY is delivered to the pill window on this (the overlay) thread.
 const HOTKEY_ID: i32 = 0x4a56;
 /// Ctrl+D, registered only while Jarvis's box is open.
 const HOTKEY_MODE_ID: i32 = 0x4a57;
 const VK_D: u32 = 0x44;
+/// 1.6.16 (Joel 20 Dec 2026): Ctrl+Shift+Space always wakes Jarvis and listens, whatever the Settings shortcut is.
+const HOTKEY_SUMMON_ID: i32 = 0x4a58;
+/// 1.6.16: Escape, registered only while Jarvis listens: same as "dismiss Jarvis".
+const HOTKEY_ESC_ID: i32 = 0x4a59;
+const VK_ESC: u32 = 0x1B;
+/// 1.6.23: re-registers the Esc hotkey 250 ms after Jarvis's own Escape was passed through to the app.
+const ESC_REARM_TIMER: usize = 0x4a59;
+/// 1.6.20 (Joel 20 Dec 2026, idea 30): Ctrl+Shift+M, always registered: microphone properly off / back on.
+const HOTKEY_MUTE_ID: i32 = 0x4a5a;
+const VK_M: u32 = 0x4D;
+const SUMMON_VK: u32 = 0x20;
+/// Ctrl+Shift+Space as the summon key, unless the Settings shortcut already is Ctrl+Shift+Space (then that one wakes it).
+fn sync_summon(hwnd: HWND, shortcut: Shortcut, on: &mut bool) {
+    let want = shortcut != Shortcut::CtrlShiftSpace;
+    if want == *on {
+        return;
+    }
+    if want {
+        *on = unsafe { RegisterHotKey(hwnd, HOTKEY_SUMMON_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, SUMMON_VK) } != 0;
+        crate::testhook::log_always("summon_hotkey", format!("ok={on}"));
+    } else {
+        unsafe { UnregisterHotKey(hwnd, HOTKEY_SUMMON_ID) };
+        *on = false;
+    }
+}
 fn register(hwnd: HWND, shortcut: Shortcut) -> bool {
     let (ctrl, alt, shift, vk) = shortcut.parts();
     let mods = MOD_NOREPEAT
@@ -129,6 +156,42 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_HOTKEY if wp as i32 == HOTKEY_ID => {
             PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Hotkey));
+        }
+        WM_HOTKEY if wp as i32 == HOTKEY_SUMMON_ID => {
+            PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Summon));
+        }
+        WM_HOTKEY if wp as i32 == HOTKEY_ESC_ID => {
+            if super::self_escape_recent() {
+                // Jarvis's own Escape (a task step): hand it to the app it was meant for, never dismiss Jarvis.
+                unsafe {
+                    UnregisterHotKey(hwnd, HOTKEY_ESC_ID);
+                    keybd_event(VK_ESC as u8, 0, 0, 0);
+                    keybd_event(VK_ESC as u8, 0, KEYEVENTF_KEYUP, 0);
+                    SetTimer(hwnd, ESC_REARM_TIMER, 250, None);
+                }
+                crate::testhook::log_always("esc_self", "passed to the app");
+            } else {
+                PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::EscKey));
+            }
+        }
+        WM_TIMER if wp == ESC_REARM_TIMER => {
+            unsafe { KillTimer(hwnd, ESC_REARM_TIMER) };
+            if super::ESC_WANTED.load(std::sync::atomic::Ordering::SeqCst) {
+                unsafe { RegisterHotKey(hwnd, HOTKEY_ESC_ID, MOD_NOREPEAT, VK_ESC) };
+            }
+        }
+        super::tray::TRAY_MSG => {
+            if let Some(pick) = super::tray::on_message(hwnd, lp) {
+                let input = match pick {
+                    super::tray::Pick::Wake => UiInput::TrayWake,
+                    super::tray::Pick::Quit => UiInput::TrayQuit,
+                    super::tray::Pick::Run(task) => UiInput::TrayRun(task),
+                };
+                PENDING.with_borrow_mut(|state| state.inputs.push(input));
+            }
+        }
+        WM_HOTKEY if wp as i32 == HOTKEY_MUTE_ID => {
+            PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::MicMute));
         }
         WM_HOTKEY if wp as i32 == HOTKEY_MODE_ID => {
             PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::SwitchMode));
@@ -298,6 +361,7 @@ pub(super) struct Windows {
     drawings: Layer,
     xchip: Layer,
     fx: Layer,
+    edges: Vec<Layer>,
     draw_wanted: bool,
     /// The one window you see. The menu and settings are separate pop-ups, shown on demand.
     pill: Layer,
@@ -305,6 +369,8 @@ pub(super) struct Windows {
     settings: Layer,
     hotkey: bool,
     box_hotkey: bool,
+    summon_hotkey: bool,
+    esc_hotkey: bool,
     shortcut: Shortcut,
     hotkey_note: Option<String>,
     excluded: bool,
@@ -341,6 +407,13 @@ impl Windows {
         let xchip = Layer::new(0, SURFACE_X, w!("Jarvis drawing x"))?;
         // Like the drawing layer: transparent to clicks and not registered as one of Jarvis's own windows.
         let fx = Layer::new(WS_EX_TRANSPARENT, SURFACE_FX, w!("Jarvis pointer"))?;
+        // 1.6.20: edge glow strips, click-through, never in screenshots, never one of Jarvis's own windows.
+        let mut edges = Vec::new();
+        for _ in 0..4 {
+            let edge = Layer::new(WS_EX_TRANSPARENT, SURFACE_EDGE, w!("Jarvis edge"))?;
+            exclude_from_capture(edge.0);
+            edges.push(edge);
+        }
         for layer in [&pill, &menu, &settings, &xchip] {
             if unsafe { SetPropW(layer.0, PILL_PROPERTY, layer.0) } == 0 {
                 return Err(backend(io::Error::last_os_error()));
@@ -381,16 +454,24 @@ impl Windows {
             );
         }
         crate::testhook::log_always("hotkey", format!("{} ok={hotkey}", shortcut.key()));
+        let mut summon_hotkey = false;
+        sync_summon(pill.0, if hotkey { shortcut } else { Shortcut::CtrlSpace }, &mut summon_hotkey);
+        super::tray::add(pill.0);
+        let mute_ok = unsafe { RegisterHotKey(pill.0, HOTKEY_MUTE_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_M) } != 0;
+        crate::testhook::log_always("mute_hotkey", format!("ok={mute_ok}"));
         Ok(Self {
             drawings,
             xchip,
             fx,
+            edges,
             draw_wanted: false,
             pill,
             menu,
             settings,
             hotkey,
             box_hotkey: false,
+            summon_hotkey,
+            esc_hotkey: false,
             shortcut,
             hotkey_note,
             excluded,
@@ -587,6 +668,21 @@ impl Surfaces for Windows {
         Ok(())
     }
 
+    fn edge_glow(&mut self, strips: &[(Pixmap, Rect)]) -> Result<(), OverlayError> {
+        for (i, edge) in self.edges.iter().enumerate() {
+            match strips.get(i) {
+                Some((image, bounds)) => {
+                    edge.draw(image, *bounds)?;
+                    edge.show(*bounds);
+                }
+                None => unsafe {
+                    ShowWindow(edge.0, SW_HIDE);
+                },
+            }
+        }
+        Ok(())
+    }
+
     fn hide_x(&mut self) -> Result<(), OverlayError> {
         unsafe { ShowWindow(self.xchip.0, SW_HIDE) };
         Ok(())
@@ -626,6 +722,22 @@ impl Surfaces for Windows {
         Ok(())
     }
 
+    fn set_esc_hotkey(&mut self, on: bool) -> Result<(), OverlayError> {
+        super::ESC_WANTED.store(on, std::sync::atomic::Ordering::SeqCst);
+        if on == self.esc_hotkey {
+            return Ok(());
+        }
+        if on {
+            // Another app holding Escape globally is not an error worth stopping for: Jarvis just keeps "dismiss Jarvis".
+            self.esc_hotkey = unsafe { RegisterHotKey(self.pill.0, HOTKEY_ESC_ID, MOD_NOREPEAT, VK_ESC) } != 0;
+        } else {
+            unsafe { UnregisterHotKey(self.pill.0, HOTKEY_ESC_ID) };
+            self.esc_hotkey = false;
+        }
+        crate::testhook::log_always("esc_hotkey", if self.esc_hotkey { "on" } else { "off" });
+        Ok(())
+    }
+
     fn set_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String> {
         if shortcut == self.shortcut && self.hotkey {
             return Ok(());
@@ -633,15 +745,21 @@ impl Surfaces for Windows {
         if self.hotkey {
             unsafe { UnregisterHotKey(self.pill.0, HOTKEY_ID) };
         }
+        if shortcut == Shortcut::CtrlShiftSpace {
+            // Free Ctrl+Shift+Space for the Settings shortcut itself.
+            sync_summon(self.pill.0, shortcut, &mut self.summon_hotkey);
+        }
         if register(self.pill.0, shortcut) {
             self.hotkey = true;
             self.shortcut = shortcut;
+            sync_summon(self.pill.0, shortcut, &mut self.summon_hotkey);
             self.hotkey_note = None;
             crate::testhook::log_always("hotkey", format!("{} ok=true", shortcut.key()));
             return Ok(());
         }
         // Windows refused it: put the old one back.
         self.hotkey = register(self.pill.0, self.shortcut);
+        sync_summon(self.pill.0, self.shortcut, &mut self.summon_hotkey);
         crate::testhook::log_always("hotkey", format!("{} ok=false kept={}", shortcut.key(), self.shortcut.key()));
         Err(format!("{} is used by another app, so Jarvis kept {}.", shortcut.label(), self.shortcut.label()))
     }
@@ -674,6 +792,12 @@ impl Drop for Windows {
         if self.hotkey {
             unsafe { UnregisterHotKey(self.pill.0, HOTKEY_ID) };
         }
+        let _ = self.set_esc_hotkey(false);
+        if self.summon_hotkey {
+            unsafe { UnregisterHotKey(self.pill.0, HOTKEY_SUMMON_ID) };
+        }
+        unsafe { UnregisterHotKey(self.pill.0, HOTKEY_MUTE_ID) };
+        super::tray::remove(self.pill.0);
     }
 }
 
