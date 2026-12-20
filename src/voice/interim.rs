@@ -22,6 +22,15 @@ pub const MAX_FRAMES: usize = 12_000 / 30;
 
 const _: () = assert!(FRAME == 480);
 
+/// 1.6.5 (Suite K5 on 1.6.5: "Actually, don't do that" is 1.6 s long, so no interim ever came and the stop waited for
+/// the pause read, 1.08 s after the last word): while a task runs, a reading comes after 0.75 s of speech, so a change of
+/// mind ("actually, don't do...") is caught mid-sentence. With no task running nothing changes (K12 first-action path).
+/// OWNER: voice/interim.rs TEST: cargo test --lib task_running_reads_sooner
+pub const MIN_FRAMES_TASK: usize = 750 / 30;
+
+/// Set by the app while a task runs.
+pub static TASK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Decides when to ask for an interim reading.
 #[derive(Debug, Default)]
 pub struct Pacer {
@@ -32,12 +41,17 @@ impl Pacer {
     /// Called once per 30 ms frame. `busy` is true while the speech thread still owes an earlier interim,
     /// so readings never pile up and CPU stays bounded to one whisper pass at a time.
     pub fn due(&mut self, talking: bool, buffered_frames: usize, busy: bool) -> bool {
+        self.due_with(talking, buffered_frames, busy, TASK_RUNNING.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn due_with(&mut self, talking: bool, buffered_frames: usize, busy: bool, task: bool) -> bool {
         if !talking {
             self.since = 0;
             return false;
         }
         self.since += 1;
-        if busy || self.since < EVERY_FRAMES || !(MIN_FRAMES..=MAX_FRAMES).contains(&buffered_frames) {
+        let (min, every) = if task { (MIN_FRAMES_TASK, MIN_FRAMES_TASK) } else { (MIN_FRAMES, EVERY_FRAMES) };
+        if busy || self.since < every || !(min..=MAX_FRAMES).contains(&buffered_frames) {
             return false;
         }
         self.since = 0;
@@ -71,6 +85,14 @@ mod tests {
         assert_eq!(at[0], MIN_FRAMES);
         assert!(at.windows(2).all(|w| w[1] - w[0] == EVERY_FRAMES), "{at:?}");
         assert!(*at.last().unwrap() <= MAX_FRAMES);
+    }
+
+    #[test]
+    fn task_running_reads_sooner() {
+        let mut p = Pacer::default();
+        assert_eq!((1..=200).find(|f| p.due_with(true, *f, false, true)), Some(MIN_FRAMES_TASK));
+        let mut p = Pacer::default();
+        assert_eq!((1..=200).find(|f| p.due_with(true, *f, false, false)), Some(MIN_FRAMES));
     }
 
     #[test]
