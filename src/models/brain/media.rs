@@ -19,7 +19,7 @@ pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelErro
             image
         };
         let mut bytes = Vec::new();
-        JpegEncoder::new_with_quality(&mut bytes, 85)
+        JpegEncoder::new_with_quality(&mut bytes, 78)  // 1.5.6: q78 (was q85), Joel 19 Dec 2026 6:13pm spec
             .encode_image(&image.into_rgb8())
             .map_err(|_| ModelError::Protocol("Cannot encode screen capture".into()))?;
         Ok(STANDARD.encode(bytes))
