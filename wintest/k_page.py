@@ -15,4 +15,4 @@ print(f"**{p}/{len(rows)} checks pass** across {len(set(r[0] for r in rows))} sc
 print("| scen | result | check | detail | screenshot |\n|---|---|---|---|---|")
 for r in rows: print("| " + " | ".join(r) + " |")
 print("\n## Last word to first action (seconds; bar 1.5, max 2)\n\n| scenario | raw | minus US-Sydney hop | hop |\n|---|---|---|---|")
-for t in times: print(f"| {t['scenario']} | {t['last_word_to_first_action_s']} | {t['minus_hop_s']} | {t['hop_s']} |")
+for t in times: print(f"| {t.get('scenario')} | {t.get('last_word_to_first_action_s')} | {t.get('minus_hop_s')} | {t.get('hop_s')} |")
