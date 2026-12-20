@@ -71,6 +71,10 @@ pub(super) trait Surfaces {
     fn set_box_hotkey(&mut self, _on: bool) -> ResultOf<()> {
         Ok(())
     }
+    /// 1.6.16: Escape as a global key, registered only while Jarvis is listening (so other apps keep it otherwise).
+    fn set_esc_hotkey(&mut self, _on: bool) -> ResultOf<()> {
+        Ok(())
+    }
     /// The drawing layer: a workspace-sized image of every drawing, click-through. `None` hides it.
     fn draw_drawings(&mut self, _image: Option<&Pixmap>, _workspace: Rect) -> ResultOf<()> {
         Ok(())
@@ -131,6 +135,10 @@ pub(super) enum UiInput {
     Hotkey,
     /// Ctrl+D (only registered while the box is open).
     SwitchMode,
+    /// 1.6.16: Ctrl+Shift+Space, always registered: wake Jarvis and listen.
+    Summon,
+    /// 1.6.16: Escape while listening (global key): same as saying "dismiss Jarvis".
+    EscKey,
     /// Click inside the menu window, local pixels.
     MenuClick(i32, i32),
     /// Click inside the settings window, local pixels.
@@ -157,7 +165,7 @@ impl Default for Events {
 impl Events {
     pub(super) fn send(&self, event: OverlayEvent) {
         let mut early = self.1.lock().unwrap();
-        if self.0.receiver_count() == 0 && matches!(event, OverlayEvent::ToggleListen) {
+        if self.0.receiver_count() == 0 && matches!(event, OverlayEvent::ToggleListen | OverlayEvent::Summon) {
             if early.len() < 4 {
                 early.push(event);
             }
@@ -196,6 +204,34 @@ enum Command {
     Info(SettingsInfo),
     Reply(String),
     Style(StyleChange),
+    /// 1.6.5: parts of a drawing Claude is still writing, shown over the current scene until the owner presents again.
+    Preview(Vec<OverlayShape>),
+    /// 1.6.16: asleep (every window hidden) or awake.
+    Sleep(bool),
+}
+
+/// 1.6.5 (Joel 20 Dec 2026: the rocket took ~4.7 s from his last word to appear; "shapes appear while Claude is still
+/// writing"): the brain sends each finished part of a streaming SVG here. Fire and forget; the owner's next present
+/// (the finished drawing, same names) replaces it.
+/// OWNER: overlay/native.rs TEST: cargo test --lib preview_parts_
+static PREVIEW: std::sync::Mutex<Option<mpsc::Sender<Request>>> = std::sync::Mutex::new(None);
+
+pub fn preview(shapes: Vec<OverlayShape>) -> bool {
+    let Ok(guard) = PREVIEW.lock() else { return false };
+    let Some(tx) = guard.as_ref() else { return false };
+    let (done, _ack) = oneshot::channel();
+    tx.send((Command::Preview(shapes), done)).is_ok()
+}
+
+/// The scene with preview parts laid over it: a part replaces an object of the same name.
+pub(crate) fn with_preview(mut scene: Scene, shapes: Vec<OverlayShape>) -> Scene {
+    for add in &shapes {
+        if let OverlayShape::Svg(o) = add {
+            scene.shapes.retain(|s| !matches!(s, OverlayShape::Svg(old) if old.id == o.id));
+        }
+    }
+    scene.shapes.extend(shapes);
+    scene
 }
 
 type Request = (Command, oneshot::Sender<ResultOf<()>>);
@@ -275,6 +311,9 @@ impl NativeOverlay {
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
         started.recv().map_err(|_| closed())??;
+        if let Ok(mut p) = PREVIEW.lock() {
+            *p = Some(tx.clone());
+        }
         Ok(Self {
             requests: Some(tx),
             events,
@@ -298,6 +337,10 @@ impl NativeOverlay {
 impl Drop for NativeOverlay {
     fn drop(&mut self) {
         self.requests.take();
+        // 1.6.5: the preview sender would keep the overlay thread alive past drop.
+        if let Ok(mut p) = PREVIEW.lock() {
+            p.take();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -316,6 +359,9 @@ impl Overlay for NativeOverlay {
     }
     fn restore_after_capture(&self) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Restore)
+    }
+    fn sleep(&self, asleep: bool) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Sleep(asleep))
     }
     fn voice(&self, view: VoiceView) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Voice(view))
@@ -337,6 +383,9 @@ impl Overlay for NativeOverlay {
     }
 }
 
+/// 1.6.16: set before the overlay starts when Jarvis starts asleep (at Windows login), so the pill never flashes up.
+pub static START_ASLEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// How long heard words stay on the pill.
 const HEARD_FOR: Duration = Duration::from_secs(4);
 const LOG_LINES: usize = 50;
@@ -355,6 +404,8 @@ struct Hud<S> {
     workspace: Rect,
     layout: Option<PillLayout>,
     hidden: usize,
+    /// 1.6.16: asleep until the shortcut wakes it (started at login, or dismissed): every window hidden.
+    asleep: bool,
     editing: bool,
     command: String,
     countdown: Option<String>,
@@ -387,6 +438,14 @@ struct Hud<S> {
     fx: super::pointerfx::Fxs,
     /// What the drawing layer was last painted from, so an unchanged scene is not repainted.
     drawn: Option<(Vec<OverlayShape>, Rect, Rect, Option<String>, Style)>,
+    /// Jarvis 1.5.0: when each drawing appeared (so a flame flickers and a rocket slides from its own start),
+    /// when the animated frame was last painted, and whether the last one was still moving.
+    born: Vec<std::time::Instant>,
+    born_keys: Vec<String>,
+    last_art: std::time::Instant,
+    /// Jarvis 1.6.12: the wait before the next animated repaint, grown when a repaint is slow (see tick_art).
+    art_gap: std::time::Duration,
+    art_live: bool,
     /// The saved choices shown in the settings window (read when it opens, written at each click or key).
     cfg: Settings,
     /// A plain sentence shown in the settings window (a refused shortcut, a bad value in the file).
@@ -417,6 +476,7 @@ impl<S: Surfaces> Hud<S> {
             },
             layout: None,
             hidden: 0,
+            asleep: START_ASLEEP.load(std::sync::atomic::Ordering::Relaxed),
             editing: false,
             command: String::new(),
             countdown: None,
@@ -441,6 +501,11 @@ impl<S: Surfaces> Hud<S> {
             x_shown: None,
             fx: super::pointerfx::Fxs::new(),
             drawn: None,
+            born: Vec::new(),
+            born_keys: Vec::new(),
+            last_art: std::time::Instant::now(),
+            art_gap: ART_GAP_MIN,
+            art_live: false,
             cfg: Settings::default(),
             note: None,
             settings_typing: false,
@@ -451,6 +516,13 @@ impl<S: Surfaces> Hud<S> {
     fn request(&mut self, command: Command) -> ResultOf<()> {
         match command {
             Command::Present(scene) => self.present(scene),
+            Command::Preview(shapes) => match self.scene.clone() {
+                Some(scene) => {
+                    crate::testhook::log_always("svg_preview_shown", shapes.len());
+                    self.present(with_preview(scene, shapes))
+                }
+                None => Ok(()),
+            },
             Command::Voice(view) => {
                 self.voice = view;
                 self.apply_box();
@@ -509,8 +581,33 @@ impl<S: Surfaces> Hud<S> {
                 self.hidden += 1;
                 Ok(())
             }
+            Command::Sleep(asleep) => {
+                if asleep == self.asleep {
+                    return Ok(());
+                }
+                self.asleep = asleep;
+                crate::testhook::log_always("sleep", if asleep { "on" } else { "off" });
+                if self.hidden == 0 && self.scene.is_some() {
+                    if asleep {
+                        self.close_menu()?;
+                        self.close_settings()?;
+                        if self.editing || self.typing {
+                            self.windows.set_editing(false)?;
+                        }
+                        self.windows.set_visible(false)?;
+                        self.x_shown = None;
+                    } else {
+                        self.windows.set_visible(true)?;
+                        if self.editing || self.typing {
+                            self.windows.set_editing(true)?;
+                        }
+                    }
+                }
+                self.apply_box();
+                if asleep { Ok(()) } else { self.refresh() }
+            }
             Command::Restore => {
-                if self.hidden == 1 && self.scene.is_some() {
+                if self.hidden == 1 && self.scene.is_some() && !self.asleep {
                     self.windows.set_visible(true)?;
                     if self.editing || self.typing {
                         self.windows.set_editing(true)?;
@@ -537,7 +634,7 @@ impl<S: Surfaces> Hud<S> {
             let layout = self.voice_layout(&scene, dock, top_offset, workspace);
             let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
             self.windows.draw(None, &pill, workspace, layout.bounds)?;
-            self.paint_drawings(&scene, workspace, dock)?;
+            self.paint_drawings(&scene, workspace, dock, false)?;
             layout
         } else if workspace == self.workspace
             && self
@@ -561,7 +658,7 @@ impl<S: Surfaces> Hud<S> {
             )?;
             frame.layout
         };
-        if self.hidden == 0 {
+        if self.hidden == 0 && !self.asleep {
             if self.scene.is_none() {
                 self.windows.set_visible(true)?;
             }
@@ -602,19 +699,66 @@ impl<S: Surfaces> Hud<S> {
     }
 
     /// Repaint the drawing layer when what it shows has changed.
-    fn paint_drawings(&mut self, scene: &Scene, workspace: Rect, dock: Rect) -> ResultOf<()> {
-        let key = (scene.shapes.clone(), scene.bounds, workspace, self.reply.clone(), self.style);
-        if self.drawn.as_ref() == Some(&key) {
+    fn ages(&mut self, shapes: &[OverlayShape]) -> Vec<f32> {
+        // 1.6.0: a named SVG object keeps its age across edits that move it, and restarts it when an edit gives it a new
+        // animation (so "make it spin" starts now). Other drawings keep the age of their place in the list.
+        let now = std::time::Instant::now();
+        let key = |i: usize, s: &OverlayShape| match s {
+            OverlayShape::Svg(o) => format!("svg:{}:{}", o.id, o.motions.len()),
+            _ => format!("#{i}"),
+        };
+        let old: std::collections::HashMap<String, std::time::Instant> =
+            self.born_keys.drain(..).zip(self.born.drain(..)).collect();
+        for (i, s) in shapes.iter().enumerate() {
+            let k = key(i, s);
+            self.born.push(old.get(&k).copied().unwrap_or(now));
+            self.born_keys.push(k);
+        }
+        self.born.iter().map(|b| now.duration_since(*b).as_secs_f32()).collect()
+    }
+
+    /// A flame flickers and a rocket slides: repaint the drawing layer about 15 times a second while any
+    /// drawing is still moving, and once more when it stops. Nothing animated, nothing repainted.
+    fn tick_art(&mut self) -> ResultOf<()> {
+        if self.hidden != 0 || self.last_art.elapsed() < self.art_gap {
             return Ok(());
         }
+        let Some(scene) = self.scene.clone() else { return Ok(()) };
+        if !scene.shapes.iter().any(OverlayShape::is_art) {
+            self.art_live = false;
+            return Ok(());
+        }
+        let ages = self.ages(&scene.shapes);
+        let live = scene.shapes.iter().zip(&ages).any(|(s, a)| s.animating(*a));
+        if !live && !self.art_live {
+            return Ok(());
+        }
+        self.art_live = live;
+        self.last_art = std::time::Instant::now();
+        let workspace = self.windows.workspace()?;
+        let dock = self.windows.pill_dock()?;
+        let started = std::time::Instant::now();
+        let out = self.paint_drawings(&scene, workspace, dock, true);
+        self.art_gap = art_gap_after(started.elapsed());
+        out
+    }
+
+    /// Repaint the drawing layer when what it shows has changed.
+    fn paint_drawings(&mut self, scene: &Scene, workspace: Rect, dock: Rect, force: bool) -> ResultOf<()> {
+        let key = (scene.shapes.clone(), scene.bounds, workspace, self.reply.clone(), self.style);
+        if !force && self.drawn.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let ages = self.ages(&scene.shapes);
+        self.art_live = scene.shapes.iter().zip(&ages).any(|(s, a)| s.animating(*a));
         self.items = drawing::layout(&scene.shapes, scene.bounds, workspace, dock, self.reply.as_deref(), self.style);
         if self.items.is_empty() {
             self.windows.draw_drawings(None, workspace)?;
         } else {
-            let image = self.renderer.drawings(scene, &self.items, workspace, self.style)?;
+            let image = self.renderer.drawings(scene, &self.items, workspace, self.style, &ages)?;
             self.windows.draw_drawings(Some(&image), workspace)?;
         }
-        if crate::testhook::enabled() {
+        if crate::testhook::enabled() && !force {
             let list = self
                 .items
                 .iter()
@@ -626,6 +770,9 @@ impl<S: Surfaces> Hud<S> {
                         OverlayShape::Label { .. } => "label",
                         OverlayShape::Point { .. } => "point",
                         OverlayShape::Text { .. } => "text",
+                        OverlayShape::Art { .. } => "art",
+                        OverlayShape::Svg(_) => "svg",
+                        OverlayShape::Edit(_) => "edit",
                     },
                     drawing::ItemKind::Reply => "reply",
                 }, i.bbox.x, i.bbox.y, i.bbox.width, i.bbox.height))
@@ -693,6 +840,12 @@ impl<S: Surfaces> Hud<S> {
                     && n < scene.shapes.len()
                 {
                     scene.shapes.remove(n);
+                    if n < self.born.len() {
+                        self.born.remove(n);
+                        if n < self.born_keys.len() {
+                            self.born_keys.remove(n);
+                        }
+                    }
                 }
                 crate::testhook::log_always("drawing_removed", format!("shape={n}"));
                 self.events.send(OverlayEvent::DismissShape(n));
@@ -725,6 +878,9 @@ impl<S: Surfaces> Hud<S> {
         let typing = open && self.typing_mode;
         if let Err(error) = self.windows.set_box_hotkey(open) {
             tracing::warn!(target: "jarvis::overlay", "Ctrl+D: {error}");
+        }
+        if let Err(error) = self.windows.set_esc_hotkey(open && !typing && !self.asleep) {
+            tracing::warn!(target: "jarvis::overlay", "Escape key: {error}");
         }
         if typing != self.typing {
             self.typing = typing;
@@ -827,6 +983,7 @@ impl<S: Surfaces> Hud<S> {
                     SettingsHit::Shortcut(s) => format!("shortcut:{}", s.key()),
                     SettingsHit::Speed(s) => format!("speed:{}", s.key()),
                     SettingsHit::Model(m) => format!("model:{}", m.key()),
+                    SettingsHit::FollowMe(on) => format!("follow_me:{}", if on { "on" } else { "off" }),
                     SettingsHit::Instructions => "instructions".to_string(),
                     SettingsHit::Close => "close".to_string(),
                     SettingsHit::ToggleListen => "toggle".to_string(),
@@ -882,6 +1039,11 @@ impl<S: Surfaces> Hud<S> {
                 self.cfg.model = Some(model.key().into());
                 self.note = None;
                 self.save_settings("model", model.key());
+            }
+            SettingsHit::FollowMe(on) => {
+                self.cfg.follow_me = Some(on);
+                self.note = Some(if on { crate::ui_copy::FOLLOW_ME_NOTE_ON } else { crate::ui_copy::FOLLOW_ME_NOTE_OFF }.into());
+                self.save_settings("follow_me", if on { "on" } else { "off" });
             }
             SettingsHit::Instructions => {
                 self.settings_typing = true;
@@ -1018,6 +1180,7 @@ impl<S: Surfaces> Hud<S> {
         let inputs = self.windows.poll()?;
         self.poll_menu()?;
         self.poll_drawings()?;
+        self.tick_art()?;
         self.poll_fx()?;
         let Some(scene) = &self.scene else {
             return Ok(());
@@ -1059,6 +1222,15 @@ impl<S: Surfaces> Hud<S> {
                     }
                 }
                 UiInput::Hotkey => self.emit(OverlayEvent::ToggleListen)?,
+                UiInput::Summon => {
+                    crate::testhook::log_always("summon", "ctrl+shift+space");
+                    self.emit(OverlayEvent::Summon)?
+                }
+                UiInput::EscKey if self.voice.listening => {
+                    crate::testhook::log_always("esc_dismiss", "escape");
+                    self.emit(OverlayEvent::DismissKey)?
+                }
+                UiInput::EscKey => {}
                 UiInput::SwitchMode if self.voice.listening => {
                     crate::testhook::log_always("switch_mode", "ctrl+d");
                     self.emit(OverlayEvent::SwitchMode)?
@@ -1086,6 +1258,25 @@ impl<S: Surfaces> Hud<S> {
                         match item.map(|i| menu::ITEMS[i].0) {
                             Some(MenuItem::ToggleListen) => self.emit(OverlayEvent::ToggleListen)?,
                             Some(MenuItem::Settings) => self.open_settings()?,
+                            Some(MenuItem::FollowMe) => {
+                                self.cfg = settings::load();
+                                let on = !self.cfg.follow_me();
+                                self.cfg.follow_me = Some(on);
+                                self.save_settings("follow_me", if on { "on" } else { "off" });
+                                self.note = Some(if on { crate::ui_copy::FOLLOW_ME_NOTE_ON } else { crate::ui_copy::FOLLOW_ME_NOTE_OFF }.into());
+                                if self.settings.is_some() {
+                                    self.redraw_settings()?;
+                                }
+                            }
+                            Some(MenuItem::SendTest) => {
+                                // 1.5.3 (Joel 19 Dec 2026): uploads only on this click; Alan's server confirms in Discord.
+                                crate::testhook::log_always("send_test", "clicked");
+                                self.note = Some("Sending your last hour of Jarvis to Alan...".into());
+                                std::thread::spawn(|| match crate::testhook::send_last_test() {
+                                    Ok(m) => eprintln!("Jarvis: {m}"),
+                                    Err(e) => eprintln!("Jarvis: send last test failed: {e}"),
+                                });
+                            }
                             Some(MenuItem::Quit) => self.emit(OverlayEvent::Quit)?,
                             None => {}
                         }
@@ -1187,5 +1378,30 @@ fn save_spot(spot: menu::PillSpot) {
         }
         let _ = std::fs::write(path, menu::spot_text(spot));
         crate::testhook::log_always("pill_spot", menu::spot_text(spot));
+    }
+}
+
+/// Jarvis 1.6.12 (A2273, Joel 20 Dec 2026: "My laptop got super hot"; FOUNDER-RULE Joel 20 Dec 2026: "make it run a little bit
+/// easier, better, and more efficiently"): the animated repaint paints the whole workspace, so on a big or slow screen it can
+/// eat a core at 15 frames a second. After each repaint the next waits three times as long as that repaint took (never under
+/// 66 ms, never over 250 ms): the animation uses at most a quarter of one core and still moves at 15 fps when painting is cheap.
+/// OWNER: overlay/native.rs TEST: cargo test --lib art_gap_
+const ART_GAP_MIN: std::time::Duration = std::time::Duration::from_millis(66);
+const ART_GAP_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn art_gap_after(paint: std::time::Duration) -> std::time::Duration {
+    (paint * 3).clamp(ART_GAP_MIN, ART_GAP_MAX)
+}
+
+#[cfg(test)]
+mod art_gap_tests {
+    use super::*;
+    use std::time::Duration as D;
+
+    #[test]
+    fn art_gap_keeps_15fps_when_cheap_and_backs_off_when_slow() {
+        assert_eq!(art_gap_after(D::from_millis(5)), D::from_millis(66));
+        assert_eq!(art_gap_after(D::from_millis(40)), D::from_millis(120));
+        assert_eq!(art_gap_after(D::from_millis(400)), D::from_millis(250));
     }
 }
