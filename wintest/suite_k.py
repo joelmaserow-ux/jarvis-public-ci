@@ -112,8 +112,12 @@ class Ctx:
             for f in ("cake.html", "cookies.html"):
                 subprocess.Popen([c, r"--user-data-dir=C:\chrome-k", f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
             time.sleep(2)
-        self.app = J.App("k", real=True, extra_env={"JARVIS_CHROME_USER_DATA_DIR": r"C:\chrome-k", "JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet")}, in_shots=True)
-        self.app.wait_ready()
+        bg = os.environ.get("K_SCEN") in ("13", "14")   # K13/K14: started the way Windows login starts it (asleep, hidden)
+        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env={**({"JARVIS_TEST_WAKE": "1"} if bg else {}), "JARVIS_CHROME_USER_DATA_DIR": r"C:\chrome-k", "JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet")}, in_shots=True)
+        if bg:
+            self.app.wait("voice", "Ready", 120); time.sleep(2)
+        else:
+            self.app.wait_ready()
 
     def listen_on(self):
         st = [d for _, ev, d in self.app.lines() if ev == "listen"]
@@ -363,7 +367,42 @@ def s12(c, J):
     J.record("K12 same, minus the measured US-to-Sydney hop", med is not None and med - HOP < 1.5, f"hop={HOP:.2f}s minus_hop={None if med is None else round(med - HOP, 2)}")
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12}
+def s13(c, J):
+    """Joel 20 Dec 9:38pm: 'I did Control + Shift + Space and Jarvis never popped up.' Asleep (login start) -> Ctrl+Shift+Space."""
+    reg = c.app.find("summon_hotkey")
+    hidden_before = J.win("Jarvis pill") is None
+    k = c.app.mark(); J.key_combo(0x11, 0x10, 0x20); t0 = time.time()
+    got = c.app.wait("summon", None, 5, after=k)
+    lis = c.app.wait("listen", "on", 5, after=k)
+    t_vis = None
+    while time.time() - t0 < 5:
+        if J.win("Jarvis pill"):
+            t_vis = round(time.time() - t0, 2); break
+        time.sleep(0.1)
+    J.record("K13 Ctrl+Shift+Space is registered at a login start", bool(reg) and "ok=true" in reg[2], f"summon_hotkey={reg}")
+    J.record("K13 Jarvis starts hidden (asleep) at a login start", hidden_before, f"pill visible before key={not hidden_before}")
+    J.record("K13 Ctrl+Shift+Space wakes Jarvis: pill on screen within 2 s and listening", got is not None and lis is not None and t_vis is not None and t_vis <= 2.0,
+             f"summon={got} listen={lis} pill_visible_after={t_vis}s", [J.shot("k13")])
+
+
+def s14(c, J):
+    """Joel 20 Dec 9:38pm: 'I also said Jarvis and nothing happened either.' Asleep -> say 'Jarvis, new tab.'"""
+    w = os.path.abspath(os.path.join(CLIPDIR, "jarvis_new_tab__en-AU-NatashaNeural.wav"))
+    k = c.app.mark(); c.app.say(w); t0 = time.time()
+    clip_ok = c.app.wait("audio_clip", None, 30, after=k)
+    heard = c.app.wait("voice", "Heard", 30, after=k)
+    woke = c.app.wait("wake_word", None, 30, after=k)
+    t_vis = None
+    while time.time() - t0 < 30:
+        if J.win("Jarvis pill"):
+            t_vis = round(time.time() - t0, 2); break
+        time.sleep(0.1)
+    voice = [d for ms, ev, d in c.app.lines()[k:] if ev == "voice"][:6]
+    J.record("K14 the microphone hears speech while asleep", clip_ok is not None and heard is not None, f"audio_clip={clip_ok} voice={voice}")
+    J.record("K14 saying 'Jarvis, ...' while asleep wakes Jarvis (pill on screen)", woke is not None and t_vis is not None, f"wake_word={woke} pill_visible_after={t_vis}s", [J.shot("k14")])
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14}
 
 
 def run(Jmod):
