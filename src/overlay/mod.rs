@@ -5,6 +5,8 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+pub mod art;
+pub mod svgart;
 mod boxmode;
 pub mod drawing;
 mod fake;
@@ -15,11 +17,15 @@ mod native;
 mod render;
 #[cfg(target_os = "windows")]
 mod win32;
+#[cfg(target_os = "windows")]
+mod tray;
+#[cfg(target_os = "windows")]
+pub use tray::autostart_wanted;
 
 pub use drawing::{SizeChange, Style, StyleChange};
 pub use fake::{FakeOverlay, NoopOverlay};
 pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
-pub use native::NativeOverlay;
+pub use native::{NativeOverlay, START_ASLEEP, preview as preview_parts};
 pub use menu::{MenuItem, PillView};
 pub use render::RenderedScene;
 
@@ -67,6 +73,10 @@ pub trait Overlay: Send + Sync {
     fn settings_info(&self, _info: SettingsInfo) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async { Ok(()) })
     }
+    /// 1.6.16: asleep, Jarvis runs with every window hidden until the shortcut wakes it.
+    fn sleep(&self, _asleep: bool) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Listening state as the pill draws it.
@@ -105,6 +115,26 @@ pub enum OverlayShape {
     Point { at: NormPoint },
     /// Plain text written anywhere on the screen (top-left corner at the point).
     Text { at: NormPoint, text: String },
+    /// Jarvis 1.5.0: a coloured, filled drawing made of parts, each with its own animation.
+    Art { parts: Vec<art::ArtPart> },
+    /// Jarvis 1.6.0: one named SVG object (curves, gradients, text), drawn once and then moved, turned, tinted, animated.
+    Svg(Box<svgart::SvgObj>),
+    /// Jarvis 1.6.0: a change to named objects already on screen. Applied by the owner, never kept in the scene.
+    Edit(Box<svgart::SvgEdit>),
+}
+
+impl OverlayShape {
+    /// True while this drawing still changes with time.
+    pub fn animating(&self, age: f32) -> bool {
+        match self {
+            OverlayShape::Art { parts } => art::animating(parts, age),
+            OverlayShape::Svg(o) => svgart::animating(o, age),
+            _ => false,
+        }
+    }
+    pub fn is_art(&self) -> bool {
+        matches!(self, OverlayShape::Art { .. } | OverlayShape::Svg(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,8 +174,14 @@ pub enum OverlayEvent {
     CloseBox,
     /// The menu's Quit.
     Quit,
+    /// 1.6.16 (Joel 20 Dec 2026: "hit ctrl shift space and Jarvis pops up and starts listening"): wake and listen.
+    Summon,
+    /// 1.6.16 (Joel 20 Dec 2026: "hit escape, and it does the same thing as me saying dismiss Jarvis").
+    DismissKey,
     /// The person clicked the X on drawing number N (an index into `Scene::shapes`).
     DismissShape(usize),
+    /// 1.6.19: a past task tapped in the tray's recent list: wake and run it again.
+    RunTask(String),
 }
 
 #[derive(Debug, Error)]

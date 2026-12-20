@@ -1,4 +1,7 @@
 pub mod audio;
+pub mod chime;
+pub mod history;
+pub mod browser;
 pub mod commands;
 pub mod control;
 pub mod desktop;
