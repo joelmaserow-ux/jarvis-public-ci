@@ -42,6 +42,9 @@ fn model_path() -> Option<PathBuf> {
 
 /// "Stopped" is a terminal state upstream. For a voice assistant it only means the task stopped, so
 /// go back to Ready shortly after.
+/// 1.6.19 idea 3: about 2 minutes of silence puts Jarvis back to sleep.
+const AUTO_SLEEP: Duration = Duration::from_secs(120);
+
 fn resume_soon(control: &ControlHandle) {
     let control = control.clone();
     tokio::spawn(async move {
@@ -50,7 +53,38 @@ fn resume_soon(control: &ControlHandle) {
     });
 }
 
-pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>) -> Result<(), Error> {
+/// 1.6.16 (Joel 20 Dec 2026: "instead of me having to start it up everytime"): Jarvis starts with Windows, asleep.
+/// HKCU Run value points at this exe with --background; rewritten on every start so it follows the install folder.
+/// Never in tests (JARVIS_TEST_LOG) or with JARVIS_NO_AUTOSTART set.
+fn ensure_autostart() {
+    if jarvis::testhook::enabled() || std::env::var_os("JARVIS_NO_AUTOSTART").is_some() {
+        return;
+    }
+    // 1.6.19: turned off from the tray menu stays off.
+    if !jarvis::overlay::autostart_wanted() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let value = format!("\"{}\" --background", exe.display());
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let done = std::process::Command::new("reg")
+        .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Jarvis", "/t", "REG_SZ", "/d", &value, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    eprintln!("Jarvis: start with Windows: {}", if done.is_ok_and(|s| s.success()) { "on" } else { "could not set" });
+}
+
+pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>, background: bool) -> Result<(), Error> {
+    ensure_autostart();
+    let mut asleep = background && prompt.is_none();
+    if asleep {
+        let _ = app.overlay.sleep(true).await;
+    }
+    // 1.5.32: read the installed apps in the background now, so "open WhatsApp" opens the app at once.
+    jarvis::commands::launcher::warm();
     let model = model_path();
     let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
     let engine = Engine::start(model.clone(), app.audio.clone(), voice_tx);
@@ -89,19 +123,79 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
     let updates = crate::selfupdate::spawn_checker();
     let mut last_used = Instant::now();
     let mut task_busy = false;
+    // 1.6.19 (Joel 20 Dec 2026, idea 3): awake with nothing said or done for AUTO_SLEEP goes back to sleep
+    // (mic off, windows hidden; the drawing comes back on the next wake). Never while a task runs, never in tests.
+    let mut last_spoke = Instant::now();
+    // 1.6.20 (ideas 5, 30): Jarvis's own voice turns the mic off while it speaks (it must never hear itself);
+    // Ctrl+Shift+M turns the mic properly off until pressed again.
+    let (spoke_tx, mut spoke_rx) = mpsc::unbounded_channel::<()>();
+    let mut speaking = false;
+    let mut mic_muted = false;
+    // 1.6.21 idea 6: while asleep the mic stays on (speech is read on the laptop, no cost) only to hear "Jarvis".
+    let mut wake_listening = false;
+    // 1.6.21 idea 24: the tasks done since Jarvis last woke, for "remember this as morning".
+    let mut session_tasks: Vec<String> = Vec::new();
+    if asleep && jarvis::speech::wake_wanted() {
+        engine.set_listening(true);
+        wake_listening = true;
+    }
+    // 1.6.24 ideas 18/20/21: the running Claude task (words, start, replayed, background) and whether it went wrong.
+    let mut task_now: Option<(String, Instant, bool, bool)> = None;
+    let mut task_failed = false;
+    // 1.6.24 idea 18: a replay that fails hands its words back here for Claude.
+    let (replay_tx, mut replay_rx) = mpsc::unbounded_channel::<String>();
+    // 1.6.24 idea 31: tasks from his phone, picked up every ~10 s (never in tests unless a test URL is set).
+    let (phone_tx, mut phone_rx) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            for task in jarvis::learn::poll_phone() {
+                if phone_tx.send(task).is_err() {
+                    return;
+                }
+            }
+        }
+    });
     let mut update_tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             biased;
             _ = tokio::signal::ctrl_c() => break,
             _ = update_tick.tick() => {
+                // 1.6.21 ideas 12, 14: timed tasks wake Jarvis and run; reminders are spoken (even asleep).
+                let due = jarvis::schedule::take_due(jarvis::schedule::now_unix());
+                if !due.is_empty() {
+                    for item in due {
+                        jarvis::testhook::log_always("timed_due", &item.task);
+                        if item.remind {
+                            jarvis::chime::play(true);
+                            let sir = if jarvis::speech::sir_wanted() { ", sir" } else { "" };
+                            let words = format!("Reminder{sir}: {}", item.task);
+                            let _ = app.overlay.heard(words.clone()).await;
+                            let _ = jarvis::speech::say(words);
+                        } else {
+                            jarvis::models::brain::wake_claude();
+                            inputs.push_back(Input::Summon);
+                            inputs.push_back(Input::Replay(item.task));
+                        }
+                    }
+                } else if !asleep
+                    && !task_busy
+                    && !jarvis::testhook::enabled()
+                    && last_spoke.elapsed() >= AUTO_SLEEP
+                    && controller.listening()
+                {
+                    jarvis::testhook::log_always("auto_sleep", "quiet");
+                    last_spoke = Instant::now();
+                    inputs.push_back(Input::Dismiss);
+                } else {
                 let staged = updates.borrow().clone();
                 if let Some(staged) = staged
                     && !task_busy
                     && last_used.elapsed() >= crate::selfupdate::idle_needed()
                 {
                     let _ = app.overlay.heard(format!("Updating Jarvis to {}...", staged.version)).await;
-                    match crate::selfupdate::install_now(&staged) {
+                    match crate::selfupdate::install_now(&staged, asleep) {
                         Ok(()) => break,
                         Err(e) => {
                             eprintln!("Jarvis: update {} not installed: {e}", staged.version);
@@ -111,6 +205,7 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                     }
                 }
                 continue;
+                }
             }
             event = overlay_events.next() => match event {
                 Some(Ok(OverlayEvent::ToggleListen)) => {
@@ -119,6 +214,31 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                 }
                 Some(Ok(OverlayEvent::SwitchMode)) => inputs.push_back(Input::SwitchMode),
                 Some(Ok(OverlayEvent::CloseBox)) => inputs.push_back(Input::Close),
+                Some(Ok(OverlayEvent::Summon)) => {
+                    jarvis::testhook::log_always("toggle", "summon");
+                    // Speech is local and starts at once; Claude gets its warm-up in the same moment.
+                    jarvis::models::brain::wake_claude();
+                    inputs.push_back(Input::Summon)
+                }
+                Some(Ok(OverlayEvent::DismissKey)) => inputs.push_back(Input::Dismiss),
+                Some(Ok(OverlayEvent::MicMute)) => {
+                    mic_muted = !mic_muted;
+                    jarvis::testhook::log_always("mic_mute", if mic_muted { "on" } else { "off" });
+                    if mic_muted {
+                        engine.set_listening(false);
+                        let _ = app.overlay.heard("Microphone off. Ctrl+Shift+M turns it back on.".into()).await;
+                    } else {
+                        if controller.listening() && !controller.typing() && !speaking {
+                            engine.set_listening(true);
+                        }
+                        let _ = app.overlay.heard("Microphone on".into()).await;
+                    }
+                }
+                Some(Ok(OverlayEvent::RunTask(task))) => {
+                    jarvis::models::brain::wake_claude();
+                    inputs.push_back(Input::Summon);
+                    inputs.push_back(Input::Replay(task));
+                }
                 Some(Ok(OverlayEvent::SubmitCommand(text))) => {
                     jarvis::testhook::log_always("typed_sent", &text);
                     inputs.push_back(Input::Typed(text))
@@ -131,9 +251,65 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                 Some(Ok(_)) => {}
                 Some(Err(error)) => eprintln!("{error}"),
             },
+            Some(task) = phone_rx.recv() => {
+                jarvis::testhook::log_always("phone_task", &task);
+                jarvis::learn::phone_started(&task);
+                jarvis::models::brain::wake_claude();
+                let _ = app.overlay.heard(format!("From your phone: {task}")).await;
+                inputs.push_back(Input::Summon);
+                inputs.push_back(Input::Replay(task));
+            }
+            Some(text) = replay_rx.recv() => {
+                // A remembered replay did not work: forget it and let Claude do the task.
+                jarvis::testhook::log_always("replay_failed", &text);
+                jarvis::learn::forget(&text);
+                task_now = None;
+                jarvis::learn::set_background(false);
+                jarvis::learn::begin(&text);
+                task_now = Some((text.clone(), Instant::now(), false, false));
+                let _ = control.command(text).await;
+            }
+            Some(()) = spoke_rx.recv() => {
+                speaking = false;
+                if controller.listening() && !controller.typing() && !mic_muted {
+                    engine.set_listening(true);
+                }
+                continue;
+            }
             Some(event) = voice_rx.recv() => {
                 jarvis::testhook::log_always("voice", format!("{event:?}"));
-                inputs.push_back(Input::Voice(event))
+                if asleep {
+                    // Asleep: only a sentence that starts with the name does anything.
+                    if let VoiceEvent::Heard(text) = &event
+                        && let Some(rest) = jarvis::voice::phrase::wake_call(text)
+                    {
+                        jarvis::testhook::log_always("wake_word", &rest);
+                        jarvis::models::brain::wake_claude();
+                        inputs.push_back(Input::Summon);
+                        if !rest.is_empty() {
+                            inputs.push_back(Input::Replay(rest));
+                        }
+                    } else {
+                        continue;
+                    }
+                } else if jarvis::learn::watching()
+                    && let VoiceEvent::Heard(text) | VoiceEvent::Tail(text) = &event
+                    && jarvis::learn::watch_words(text) == Some(jarvis::learn::Watch::Done)
+                {
+                    // 1.6.24 idea 19 (Suite K17 try 1: a bare "That's it." was dropped as not meant for Jarvis): while
+                    // watching, the end words are always for Jarvis.
+                    let n = jarvis::learn::stop_watching();
+                    jarvis::testhook::log_always("watch", format!("done {n}"));
+                    let words = if n == 0 {
+                        "I didn't see any clicks, so nothing was saved.".to_string()
+                    } else {
+                        format!("Got it, {n} steps. Say remember this as, then a name.")
+                    };
+                    let _ = app.overlay.heard(words.clone()).await;
+                    let _ = jarvis::speech::say(words);
+                } else {
+                    inputs.push_back(Input::Voice(event))
+                }
             }
             event = session.recv() => match event {
                 Ok(SessionEvent::Text(delta)) => {
@@ -152,6 +328,7 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                 }
                 Ok(SessionEvent::Error(reason)) => {
                     jarvis::testhook::log_always("brain_error", &reason);
+                    task_failed = true;
                     eprintln!("{reason}");
                     // Skydive parity #13: a plan limit is never a silent fail; it shows on the pill with its reset.
                     if reason.contains("Claude plan is out of usage") {
@@ -161,11 +338,53 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                 }
                 Ok(SessionEvent::State(SessionState::Terminated)) => {
                     task_busy = false;
+                    // A stopped task is never remembered or timed.
+                    jarvis::learn::finish(false);
+                    jarvis::learn::set_background(false);
+                    task_now = None;
+                    jarvis::voice::interim::TASK_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
                     jarvis::testhook::log_always("session", "Terminated");
                     resume_soon(control)
                 }
                 Ok(SessionEvent::State(state)) => {
+                    let was_busy = task_busy;
+                    jarvis::voice::interim::acted();
                     task_busy = !matches!(state, SessionState::Ready | SessionState::Terminated);
+                    // 1.6.20: the task just finished: say a one- or two-sentence summary of the reply.
+                    if was_busy
+                        && !task_busy
+                        && jarvis::speech::enabled()
+                        && reply_at.is_some_and(|at| at.elapsed() < Duration::from_secs(20))
+                        && let Some(words) = jarvis::speech::summary(&reply)
+                    {
+                        if !jarvis::testhook::enabled() {
+                            speaking = true;
+                            engine.set_listening(false);
+                        }
+                        let done = jarvis::speech::say(words);
+                        let spoke_tx = spoke_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(Duration::from_secs(20), done).await;
+                            let _ = spoke_tx.send(());
+                        });
+                    }
+                    // 1.6.24 ideas 18, 20: a task that just finished: keep its steps, time it, send it to Alan if slow.
+                    if was_busy && !task_busy && let Some((words, at, replayed, bg)) = task_now.take() {
+                        let secs = jarvis::learn::secs_since(at);
+                        jarvis::learn::finish(!task_failed);
+                        jarvis::learn::set_background(false);
+                        jarvis::learn::note_time(&words, secs);
+                        jarvis::testhook::log_always("task_secs", format!("{secs} replayed={replayed} background={bg}"));
+                        jarvis::learn::send_speed(jarvis::learn::Speed {
+                            task: words,
+                            secs,
+                            first_action_secs: None,
+                            steps: 0,
+                            replayed,
+                            background: bg,
+                        });
+                    }
+                    jarvis::voice::interim::TASK_RUNNING.store(task_busy, std::sync::atomic::Ordering::Relaxed);
                     jarvis::testhook::log_always("session", format!("{state:?}"))
                 }
                 Err(RecvError::Lagged(_)) => {}
@@ -179,10 +398,37 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
             let early = matches!(&input, Input::Voice(VoiceEvent::Partial(_) | VoiceEvent::Tail(_)));
             for effect in controller.handle(input, Instant::now()) {
                 match effect {
-                    Effect::Listen(on) => jarvis::testhook::log_always("listen", if on { "on" } else { "off" }),
+                    Effect::Listen(on) => {
+                        jarvis::testhook::log_always("listen", if on { "on" } else { "off" });
+                        last_spoke = Instant::now();
+                        if on && asleep {
+                            asleep = false;
+                            session_tasks.clear();
+                            jarvis::chime::play(true);
+                            let _ = app.overlay.sleep(false).await;
+                        }
+                    }
+                    Effect::Dismissed => {
+                        if !asleep {
+                            jarvis::chime::play(false);
+                        }
+                        asleep = true;
+                        let _ = app.overlay.sleep(true).await;
+                    }
+                    Effect::Again => match jarvis::history::last() {
+                        // Rerun exactly as the words were first said: the same path a fresh sentence takes.
+                        Some(task) => {
+                            jarvis::testhook::log_always("again", &task);
+                            let _ = app.overlay.heard(format!("Again: {task}")).await;
+                            inputs.push_back(Input::Replay(task));
+                        }
+                        None => {
+                            let _ = app.overlay.heard("Nothing to repeat yet".into()).await;
+                        }
+                    },
                     Effect::Mic(on) => {
                         jarvis::testhook::log_always("mic", if on { "on" } else { "off" });
-                        engine.set_listening(on)
+                        engine.set_listening(on && !mic_muted && !speaking)
                     }
                     Effect::Mode(typing) => {
                         let _ = app.overlay.input_mode(typing).await;
@@ -195,6 +441,7 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                         let _ = app.overlay.voice(view).await;
                     }
                     Effect::Heard(text) => {
+                        last_spoke = Instant::now();
                         jarvis::testhook::log_always("heard", &text);
                         let _ = app.overlay.heard(text).await;
                     }
@@ -203,12 +450,29 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                         let _ = control.stop().await;
                         resume_soon(control);
                     }
+                    Effect::PauseTask => {
+                        jarvis::testhook::log_always("pause_task", "voice");
+                        let _ = control.pause().await;
+                    }
+                    Effect::ResumeTask => {
+                        jarvis::testhook::log_always("resume_task", "voice");
+                        let _ = control.resume().await;
+                    }
                     Effect::Fast(fast, text) => match {
+                        jarvis::voice::interim::acted();
+                        jarvis::history::record(&text);
+                        session_tasks.push(text.clone());
                         if early {
                             jarvis::testhook::log_always("early", format!("fast {fast:?}"));
                         }
                         jarvis::testhook::log_always("fast", format!("{fast:?}"));
-                        exec::run(&*app.desktop, &fast).await
+                        // 1.5.1 (Suite K7): "undo that" after Jarvis drew removes the drawing, not Ctrl+Z in the app.
+                        if fast.said == "undone" && control.undo_drawing().await.unwrap_or(false) {
+                            jarvis::testhook::log_always("undo_drawing", "removed");
+                            Outcome::Done
+                        } else {
+                            exec::run(&*app.desktop, &fast).await
+                        }
                     } {
                         Outcome::Done => inputs.push_back(Input::FastDone(fast)),
                         Outcome::NoSuchApp(_) | Outcome::Failed(_) => inputs.push_back(Input::FastMissed(text)),
@@ -221,11 +485,141 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                         if early {
                             jarvis::testhook::log_always("early", format!("task {text}"));
                         }
+                        // 1.6.21: timed tasks, reminders and routines are read here, on the laptop, before Claude.
+                        let mut text = text;
+                        // 1.6.24 idea 19: "watch me" ... "done".
+                        match jarvis::learn::watch_words(&text) {
+                            Some(jarvis::learn::Watch::Start) => {
+                                jarvis::testhook::log_always("watch", "start");
+                                jarvis::learn::start_watching();
+                                watch_clicks(app.desktop.clone());
+                                let words = "Watching. Do it your way, then say done.".to_string();
+                                let _ = app.overlay.heard(words.clone()).await;
+                                let _ = jarvis::speech::say(words);
+                                continue;
+                            }
+                            Some(jarvis::learn::Watch::Done) if jarvis::learn::watching() => {
+                                let n = jarvis::learn::stop_watching();
+                                jarvis::testhook::log_always("watch", format!("done {n}"));
+                                let words = if n == 0 {
+                                    "I didn't see any clicks, so nothing was saved.".to_string()
+                                } else {
+                                    format!("Got it, {n} steps. Say remember this as, then a name.")
+                                };
+                                let _ = app.overlay.heard(words.clone()).await;
+                                let _ = jarvis::speech::say(words);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        match jarvis::schedule::read(&text, jarvis::schedule::now_of_day()) {
+                            Some(jarvis::schedule::Ask::Later { delay_secs, task, remind, when }) => {
+                                jarvis::testhook::log_always("timed_set", format!("{delay_secs}s {task}"));
+                                jarvis::schedule::add(jarvis::schedule::Timed {
+                                    at: jarvis::schedule::now_unix() + delay_secs,
+                                    task: task.clone(),
+                                    remind,
+                                });
+                                let sir = if jarvis::speech::sir_wanted() { ", sir" } else { "" };
+                                let words = if remind {
+                                    format!("I'll remind you {when}{sir}.")
+                                } else {
+                                    format!("I'll do that {when}{sir}.")
+                                };
+                                let _ = app.overlay.heard(words.clone()).await;
+                                let _ = jarvis::speech::say(words);
+                                continue;
+                            }
+                            Some(jarvis::schedule::Ask::SaveRoutine(name)) => {
+                                let shown = jarvis::learn::take_watched();
+                                let words = if let Some(task) = shown {
+                                    jarvis::testhook::log_always("watch", format!("saved {name}"));
+                                    jarvis::schedule::save_routine(&name, vec![task]);
+                                    format!("Saved what you showed me as {name}. Say {name} to do it.")
+                                } else if session_tasks.is_empty() {
+                                    "Nothing to save yet: do the tasks first, then say remember this as a name.".to_string()
+                                } else {
+                                    jarvis::schedule::save_routine(&name, session_tasks.clone());
+                                    format!("Saved {} tasks as {name}. Say {name} to run them.", session_tasks.len())
+                                };
+                                let _ = app.overlay.heard(words.clone()).await;
+                                let _ = jarvis::speech::say(words);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        if let Some(name) = jarvis::schedule::routine_called(&text)
+                            && let Some(tasks) = jarvis::schedule::routines().get(&name)
+                        {
+                            jarvis::testhook::log_always("routine", &name);
+                            text = jarvis::schedule::routine_task(tasks);
+                        } else {
+                            session_tasks.push(text.clone());
+                        }
+                        jarvis::history::record(&text);
+                        // 1.6.24-draw (A2279): "show me where to click ..." only draws; the drawing fades by itself.
+                        let show_me = jarvis::showme::read(&text);
+                        if show_me {
+                            jarvis::testhook::log_always("showme", &text);
+                            jarvis::showme::begin();
+                            if jarvis::showme::claim_fader() {
+                                let c = control.clone();
+                                tokio::spawn(async move {
+                                    let until = Instant::now() + std::time::Duration::from_secs(120);
+                                    while Instant::now() < until {
+                                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                        let _ = c.fade_drawings(jarvis::showme::FADE_AFTER).await;
+                                    }
+                                    jarvis::showme::release_fader();
+                                });
+                            }
+                        } else {
+                            jarvis::showme::end();
+                        }
+                        // 1.6.24 idea 18: the same words as a task that went cleanly before replay its steps, no Claude.
+                        if !task_busy
+                            && !show_me
+                            && jarvis::control::reflex_url(&text).is_none()
+                            && let Some(steps) = jarvis::learn::recall(&text)
+                        {
+                            jarvis::testhook::log_always("replay", format!("{} steps {text}", steps.len()));
+                            task_now = Some((text.clone(), Instant::now(), true, false));
+                            task_failed = false;
+                            replay(control.clone(), steps, text.clone(), replay_tx.clone());
+                            continue;
+                        }
+                        // 1.6.24 idea 21: a long web job runs in Jarvis's own browser window, behind his.
+                        let bg = !show_me && jarvis::learn::wants_background(&text);
+                        jarvis::learn::set_background(bg);
+                        if bg {
+                            jarvis::testhook::log_always("background", &text);
+                        }
+                        if !task_busy && !show_me {
+                            jarvis::learn::begin(&text);
+                            task_now = Some((text.clone(), Instant::now(), false, bg));
+                            task_failed = false;
+                        }
                         match jarvis::control::reflex_url(&text) {
                             Some(url) => jarvis::testhook::log_always("reflex", &url),
                             None => jarvis::testhook::log_always("claude", &text),
                         }
-                        control.command(text).await
+                        // 1.5.1: speaking while paused carries the held task on with the new words, never
+                        // "Tap Resume" (Joel 19 Dec 2026: he had to say the task again).
+                        // 1.6.20 idea 23: "what I copied" sends the copied text along with the task.
+                        let mut text = jarvis::clip::with_clipboard(text);
+                        if show_me {
+                            text = jarvis::showme::instruction(&text);
+                        }
+                        if !jarvis::speech::sir_wanted() {
+                            text.push_str("\n[Do not call the person sir; plain short replies.]");
+                        }
+                        match control.command(text.clone()).await {
+                            Err(ControlError::Blocked(SessionState::Paused)) => {
+                                let _ = control.resume().await;
+                                control.command(text).await
+                            }
+                            other => other,
+                        }
                     } {
                         Ok(()) => {}
                         Err(ControlError::Blocked(_)) => {
@@ -236,7 +630,93 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                 }
             }
         }
+        sync_wake(&engine, asleep, mic_muted, &mut wake_listening);
     }
     engine.set_listening(false);
     Ok(())
+}
+
+/// 1.6.21: after a batch of inputs, keep the wake-word mic on while asleep (and off when muted or switched off).
+fn sync_wake(engine: &Engine, asleep: bool, mic_muted: bool, wake_listening: &mut bool) {
+    if !asleep {
+        *wake_listening = false;
+        return;
+    }
+    let want = !mic_muted && jarvis::speech::wake_wanted();
+    if want != *wake_listening {
+        engine.set_listening(want);
+        *wake_listening = want;
+    }
+}
+
+/// 1.6.24 idea 18: run remembered steps one after another through the same control path Claude's steps use.
+/// Any step that is refused or fails sends the words back for Claude.
+fn replay(control: ControlHandle, steps: Vec<jarvis::control::Update>, text: String, back: mpsc::UnboundedSender<String>) {
+    tokio::spawn(async move {
+        jarvis::learn::set_replaying(true);
+        let mut ok = true;
+        for (i, update) in steps.into_iter().enumerate() {
+            let Ok(status) = control.status().await else { ok = false; break };
+            let envelope = jarvis::control::Envelope {
+                session_id: status.session_id,
+                generation_id: status.generation_id,
+                seq: status.next_seq,
+                command_id: format!("replay-{i}"),
+                observation_id: None,
+                scene_revision: status.scene_revision,
+            };
+            match control.submit(envelope, update).await {
+                Ok(jarvis::control::ResultMsg::Failed(_)) | Err(_) => {
+                    ok = false;
+                    break;
+                }
+                Ok(_) => {}
+            }
+            // A step that opens a page or app gets a moment to load before the next one.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        jarvis::learn::set_replaying(false);
+        jarvis::testhook::log_always("replay_done", if ok { "ok" } else { "failed" });
+        if !ok {
+            let _ = back.send(text);
+        }
+    });
+}
+
+/// 1.6.24 idea 19: while watching, each of the person's own clicks is noted with where it was and in which window.
+/// Key presses only say "typed something" (the text itself is never kept).
+fn watch_clicks(desktop: Arc<dyn DesktopBackend>) {
+    tokio::spawn(async move {
+        let mut events = desktop.events();
+        while jarvis::learn::watching() {
+            let next = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+            let Ok(Some(Ok(event))) = next else { continue };
+            if event.source != jarvis::desktop::InputSource::Physical {
+                continue;
+            }
+            match event.kind {
+                jarvis::desktop::InputKind::Button { button, pressed: true, on_overlay: false } => {
+                    let (x, y) = cursor();
+                    let window = desktop.foreground().await.ok().flatten().map(|w| w.title).unwrap_or_default();
+                    let which = format!("{button:?}");
+                    jarvis::learn::watched(jarvis::learn::click_words(&which, x, y, &window, None));
+                }
+                jarvis::desktop::InputKind::Key { pressed: true, .. } => {
+                    jarvis::learn::watched("typed something (the same kind of text again)".into());
+                }
+                jarvis::desktop::InputKind::Scroll { delta } => {
+                    jarvis::learn::watched(format!("scrolled {}", if delta < 0 { "down" } else { "up" }));
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+fn cursor() -> (i32, i32) {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: GetCursorPos writes the point it is given.
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
 }

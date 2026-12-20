@@ -9,6 +9,7 @@ use tokio::{
     time::Instant,
 };
 
+mod batch;
 mod canvas;
 mod gate;
 mod instant;
@@ -19,7 +20,8 @@ mod work;
 
 /// Jarvis 1.2.0: the direct link a clear one-step spoken command opens with no Claude call, if any.
 pub fn reflex_url(text: &str) -> Option<String> {
-    instant::reflex_url(text)
+    // 1.5.32: an installed-app "open X" counts as a reflex too (the controller only asks is_some()).
+    instant::reflex_url(text).or_else(|| instant::reflex_app(text))
 }
 
 use crate::audio::{AudioBackend, AudioError};
@@ -255,12 +257,15 @@ enum Control {
     Status(Reply<ControlStatus>),
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
     Command(String, Reply<()>),
+    FadeDrawings(Duration, Reply<bool>),
     Stop(Reply<()>),
     Interrupt(Envelope, Update, Reply<ResultMsg>),
     Confirm(u64, Reply<ResultMsg>),
     Cancel(u64, Reply<()>),
     BeginEdit(Reply<()>),
     Resume(Reply<()>),
+    UndoDrawing(Reply<bool>),
+    Pause(Reply<()>),
 }
 
 enum Request {
@@ -363,6 +368,22 @@ impl ControlHandle {
 
     pub async fn resume(&self) -> Result<(), ControlError> {
         ask(&self.controls, Control::Resume).await
+    }
+
+    /// Jarvis 1.5.1 (Suite K7): "undo that" right after Jarvis drew removes its last drawing (true), instead of
+    /// pressing Ctrl+Z in the app underneath. False when nothing was drawn in the last two minutes.
+    pub async fn undo_drawing(&self) -> Result<bool, ControlError> {
+        ask(&self.controls, Control::UndoDrawing).await
+    }
+
+    /// 1.6.24-draw: take down a show-me drawing that has been up for `after`. True when it did.
+    pub async fn fade_drawings(&self, after: Duration) -> Result<bool, ControlError> {
+        ask(&self.controls, |tx| Control::FadeDrawings(after, tx)).await
+    }
+
+    /// 1.5.1: spoken "pause": hold the running task (kept; Resume carries it on).
+    pub async fn pause(&self) -> Result<(), ControlError> {
+        ask(&self.controls, Control::Pause).await
     }
 
     pub async fn stop(&self) -> Result<(), ControlError> {
