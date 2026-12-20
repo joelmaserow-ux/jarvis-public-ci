@@ -36,6 +36,16 @@ pub(super) struct Renderer {
     cache: SwashCache,
     /// Voice wording for the pill. Empty for the plain upstream look.
     pub(super) view: PillView,
+    /// 1.6.0: rasterised SVG objects (cropped to what they cover), so an animation only moves pictures.
+    svg_cache: std::collections::HashMap<u64, std::rc::Rc<SvgRaster>>,
+    svg_fonts: Option<std::sync::Arc<resvg::usvg::fontdb::Database>>,
+}
+
+/// One SVG object as pixels: cropped picture, where its top-left sits inside the placed box, and its centre.
+pub(super) struct SvgRaster {
+    pub pixmap: Pixmap,
+    pub off: (f32, f32),
+    pub centre: (f32, f32),
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -132,7 +142,115 @@ impl Renderer {
             fonts: FontSystem::new(),
             cache: SwashCache::new(),
             view: PillView::default(),
+            svg_cache: std::collections::HashMap::new(),
+            svg_fonts: None,
         }
+    }
+
+    /// 1.6.0: an SVG object as a cropped picture at `w` x `h` pixels, tinted. Cached; None when it draws nothing.
+    pub(super) fn svg_raster(&mut self, obj: &svgart::SvgObj, w: u32, h: u32, tint: Option<([u8; 3], f64)>) -> Option<std::rc::Rc<SvgRaster>> {
+        let (w, h) = (w.clamp(1, 8192), h.clamp(1, 8192));
+        let tint_q = tint.map(|(c, a)| (c, (a.clamp(0.0, 1.0) * 8.0).round() as u8));
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            obj.body.hash(&mut hs);
+            obj.defs.hash(&mut hs);
+            obj.view[0].to_bits().hash(&mut hs);
+            obj.view[1].to_bits().hash(&mut hs);
+            obj.flip.hash(&mut hs);
+            (w, h, tint_q).hash(&mut hs);
+            hs.finish()
+        };
+        if let Some(r) = self.svg_cache.get(&key) {
+            return Some(r.clone());
+        }
+        let t0 = std::time::Instant::now();
+        let doc = obj.document(w, h);
+        let mut opt = resvg::usvg::Options::default();
+        if doc.contains("<text") {
+            let db = self.svg_fonts.get_or_insert_with(|| {
+                let mut db = resvg::usvg::fontdb::Database::new();
+                db.load_system_fonts();
+                db.set_sans_serif_family("Segoe UI");
+                std::sync::Arc::new(db)
+            });
+            opt.fontdb = db.clone();
+            opt.font_family = "Segoe UI".into();
+        }
+        let tree = match resvg::usvg::Tree::from_str(&doc, &opt) {
+            Ok(t) => t,
+            Err(e) => {
+                crate::testhook::log_always("svg_error", format!("id={} err={e}", obj.id));
+                return None;
+            }
+        };
+        let mut full = resvg::tiny_skia::Pixmap::new(w, h)?;
+        let flip = if obj.flip { resvg::tiny_skia::Transform::from_row(-1.0, 0.0, 0.0, 1.0, w as f32, 0.0) } else { resvg::tiny_skia::Transform::identity() };
+        resvg::render(&tree, flip, &mut full.as_mut());
+        // Crop to what is drawn.
+        let data = full.data();
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+        for y in 0..h {
+            let row = &data[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+            for x in 0..w {
+                if row[(x * 4 + 3) as usize] != 0 {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x0 > x1 {
+            crate::testhook::log_always("svg_empty", format!("id={}", obj.id));
+            return None;
+        }
+        let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+        let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+        for y in y0..=y1 {
+            let a = ((y * w + x0) * 4) as usize;
+            out.extend_from_slice(&data[a..a + (cw * 4) as usize]);
+        }
+        if let Some((c, q)) = tint_q {
+            let amount = f64::from(q) / 8.0;
+            for px in out.chunks_exact_mut(4) {
+                let t = svgart::tint_pixel([px[0], px[1], px[2], px[3]], c, amount);
+                px.copy_from_slice(&t);
+            }
+        }
+        let pixmap = Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(cw, ch)?)?;
+        let r = std::rc::Rc::new(SvgRaster { pixmap, off: (x0 as f32, y0 as f32), centre: (x0 as f32 + cw as f32 / 2.0, y0 as f32 + ch as f32 / 2.0) });
+        if self.svg_cache.len() > 96 {
+            self.svg_cache.clear();
+        }
+        self.svg_cache.insert(key, r.clone());
+        crate::testhook::log_always("svg_raster", format!("id={} px={}x{} crop={}x{} ms={}", obj.id, w, h, cw, ch, t0.elapsed().as_millis()));
+        Some(r)
+    }
+
+    /// 1.6.0: draw one SVG object at its pose onto the drawing layer (workspace-local pixels).
+    fn draw_svg(&mut self, canvas: &mut Pixmap, obj: &svgart::SvgObj, bounds: Rect, workspace: Rect, age: f32) {
+        let pose = svgart::pose(obj, age);
+        let (bw, bh) = (f64::from(bounds.width), f64::from(bounds.height));
+        let (x, y, w, h) = svgart::placed(obj, f64::from(bounds.x), f64::from(bounds.y), bw, bh);
+        let tint = match (obj.tint, pose.shift) {
+            (_, Some((c, a))) => Some((c, a)),
+            (Some(c), None) => Some((c, 1.0)),
+            (None, None) => None,
+        };
+        let Some(r) = self.svg_raster(obj, w.round() as u32, h.round() as u32, tint) else { return };
+        let ox = (x + pose.dx * bw - f64::from(workspace.x)) as f32;
+        let oy = (y + pose.dy * bh + pose.dy_px - f64::from(workspace.y)) as f32;
+        let (cx, cy) = (ox + r.centre.0, oy + r.centre.1);
+        let s = pose.scale as f32;
+        let t = Transform::from_translate(ox + r.off.0, oy + r.off.1)
+            .post_translate(-cx, -cy)
+            .post_scale(s, s)
+            .post_concat(Transform::from_rotate(pose.rotate as f32))
+            .post_translate(cx, cy);
+        let paint = tiny_skia::PixmapPaint { opacity: pose.alpha.clamp(0.0, 1.0) as f32, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        canvas.draw_pixmap(0, 0, r.pixmap.as_ref(), &paint, t, None);
     }
 
     /// Source-over compositing into the premultiplied tiny-skia byte buffer.
@@ -205,7 +323,7 @@ impl Renderer {
         top_offset: u32,
     ) -> Result<RenderedScene, OverlayError> {
         let items = drawing::layout(&scene.shapes, scene.bounds, workspace, dock, None, drawing::Style::default());
-        let canvas = self.drawings(scene, &items, workspace, drawing::Style::default())?;
+        let canvas = self.drawings(scene, &items, workspace, drawing::Style::default(), &[])?;
         let layout = PillLayout::with_top_offset(scene, dock, top_offset);
         let pill = self.pill(&scene.pill, &layout, command)?;
         Ok(RenderedScene {
@@ -223,6 +341,7 @@ impl Renderer {
         items: &[drawing::Item],
         workspace: Rect,
         style: drawing::Style,
+        ages: &[f32],
     ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
@@ -288,6 +407,57 @@ impl Renderer {
                     }
                     continue;
                 }
+                OverlayShape::Art { parts } => {
+                    let age = ages.get(index).copied().unwrap_or(0.0);
+                    for part in parts {
+                        let fr = art::frame(part, age);
+                        let (dx, dy) = ((fr.dx * f64::from(scene.bounds.width)) as f32, (fr.dy * f64::from(scene.bounds.height)) as f32);
+                        let mut pts = Vec::with_capacity(part.points.len());
+                        for q in &part.points {
+                            let (x, y) = pos(*q)?;
+                            pts.push((x + dx, y + dy));
+                        }
+                        // Scale about the centre: a flame grows and shrinks, a disc pulses.
+                        let (cx, cy) = (pts.iter().map(|p| p.0).sum::<f32>() / pts.len() as f32, pts.iter().map(|p| p.1).sum::<f32>() / pts.len() as f32);
+                        let color = Color::rgba(part.color[0], part.color[1], part.color[2], (fr.alpha * 255.0) as u8);
+                        let mut b = PathBuilder::new();
+                        match part.kind {
+                            art::ArtKind::Disc => {
+                                let r = (part.radius_px as f32 * fr.scale).max(1.0);
+                                if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+                                    if part.filled {
+                                        fill(&mut canvas, &path, color);
+                                    } else {
+                                        stroke(&mut canvas, &path, color, 3.0);
+                                    }
+                                }
+                                continue;
+                            }
+                            art::ArtKind::Polygon | art::ArtKind::Line => {
+                                for (i, (x, y)) in pts.iter().enumerate() {
+                                    let (x, y) = (cx + (x - cx) * fr.scale.sqrt(), cy + (y - cy) * fr.scale);
+                                    if i == 0 { b.move_to(x, y) } else { b.line_to(x, y) }
+                                }
+                                if part.kind == art::ArtKind::Polygon {
+                                    b.close();
+                                }
+                            }
+                        }
+                        if let Some(path) = b.finish() {
+                            if part.filled && part.kind == art::ArtKind::Polygon {
+                                fill(&mut canvas, &path, color);
+                            }
+                            stroke(&mut canvas, &path, if part.filled && part.kind == art::ArtKind::Polygon { Color::rgba(17, 18, 20, (fr.alpha * 150.0) as u8) } else { color }, if part.kind == art::ArtKind::Line { 5.0 } else { 2.0 });
+                        }
+                    }
+                    continue;
+                }
+                OverlayShape::Svg(obj) => {
+                    let age = ages.get(index).copied().unwrap_or(0.0);
+                    self.draw_svg(&mut canvas, obj, scene.bounds, workspace, age);
+                    continue;
+                }
+                OverlayShape::Edit(_) => continue,
                 OverlayShape::Text { .. } => {
                     let item = &items[index];
                     self.text_block(&mut canvas, local(item.bbox, workspace), &item.lines, style, drawing::TEXT_PAD, false);
@@ -512,6 +682,8 @@ impl Renderer {
             let text = match item {
                 menu::MenuItem::ToggleListen if listening => "Pause listening",
                 menu::MenuItem::ToggleListen => "Start listening",
+                menu::MenuItem::FollowMe if crate::settings::follow_me() => crate::ui_copy::FOLLOW_ME_MENU_ON,
+                menu::MenuItem::FollowMe => crate::ui_copy::FOLLOW_ME_MENU_OFF,
                 _ => label,
             };
             self.text(&mut p, inset(row, 12, 0), text, INK, (14.0, Weight::NORMAL, Align::Left), false);

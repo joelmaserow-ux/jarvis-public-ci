@@ -4,6 +4,7 @@
 mod anthropic;
 mod chat;
 mod cli;
+mod crop;
 pub use cli::find_claude;
 pub(super) mod media;
 pub(super) mod tools;
@@ -33,4 +34,10 @@ pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Arc<dyn B
         return Ok(Arc::new(chat::Chat::cli(profile)?));
     }
     Ok(Arc::new(chat::Chat::new(profile, api_key)?))
+}
+
+/// 1.6.0 tests elsewhere draw through the real draw-tool parser.
+#[cfg(test)]
+pub fn svg_draw_for_tests(svg: &str) -> Vec<crate::overlay::OverlayShape> {
+    tools::svg_draw(&serde_json::json!({"svg": svg})).expect("draw parses")
 }
