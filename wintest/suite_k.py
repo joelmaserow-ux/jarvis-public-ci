@@ -195,6 +195,17 @@ def count_drawn(c):
     return r[-1] if r else ""
 
 
+def cpu_secs():
+    # A2273/A2277 (heat): total CPU seconds every jarvis process has used so far (Windows runner).
+    try:
+        o = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "(Get-Process jarvis -ErrorAction SilentlyContinue | Measure-Object CPU -Sum).Sum"],
+                           capture_output=True, text=True, timeout=30).stdout.strip()
+        return float(o) if o else None
+    except Exception:
+        return None
+
+
 def s2(c, J):
     k, lw = c.speak(clip("rocket", 1))
     a = c.first_action_after(k, lw); c.timing("K2", a)
@@ -203,7 +214,11 @@ def s2(c, J):
         time.sleep(4); r1, b1, _ = colour_stats(J)
     J.shot("k2-a"); time.sleep(3); r2, b2, _ = colour_stats(J); s = J.shot("k2-b")
     removed = c.events(("drawing_removed",), k)
-    time.sleep(10); r3, b3, _ = colour_stats(J)
+    cp0, w0 = cpu_secs(), time.time(); time.sleep(10); cp1, w1 = cpu_secs(), time.time(); r3, b3, _ = colour_stats(J)
+    # Heat (A2273/A2277, Joel 20 Dec 2026: "My laptop got super hot"): at most 60% of one core over the 10 s after the drawing.
+    use = None if cp0 is None or cp1 is None else (cp1 - cp0) / max(0.1, w1 - w0)
+    J.record("K2 heat: Jarvis uses under 60% of one core while the drawing is on screen", use is not None and use < 0.6,
+             "cpu=" + ("unread" if use is None else f"{use:.2f} cores over {w1 - w0:.0f} s"))
     J.record("K2 rocket drawn with red body and blue fins, filled", r1 > 400 and b1 > 200, f"red={r1} blue={b1} drawings={count_drawn(c)}")
     J.record("K2 the rocket moves (animated launch)", abs(r2 - r1) > 40 or abs(b2 - b1) > 40 or len(c.events(("drawings", "action"), k)) > 6, f"red {r1}->{r2} blue {b1}->{b2}", [s])
     J.record("K2 the drawing is still there afterwards (no removal, colours present 10 s later)", not removed and r3 + b3 > 300, f"removed={len(removed)} red={r3} blue={b3}")

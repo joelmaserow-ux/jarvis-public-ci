@@ -1,0 +1,46 @@
+name: keys-1622
+# A2277/A2282/A2284/A2286 (Joel 20 Dec 2026): test the EXACT 1.6.22 build (artifact of run 50612800258, no rebuild):
+# wake/Escape/start-with-Windows (real SendInput) + Suite K scenario 2 with the heat check.
+on:
+  push:
+    branches: [keys-1622]
+permissions: { id-token: write, contents: read, actions: read }
+jobs:
+  wake:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env: { PYTHONIOENCODING: utf-8 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python -m pip install mss pillow psutil websockets
+      - uses: actions/download-artifact@v4
+        with: { name: Jarvis-windows, run-id: 50612800258, github-token: '${{ github.token }}' }
+      - run: Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+      - name: "Wake keys + start with Windows (1.6.22)"
+        run: python wintest\wake_keys.py C:\jv\Jarvis out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: wake, path: out }
+  heat:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env: { PYTHONIOENCODING: utf-8, K_SCEN: '2', JARVIS_CLI_MODEL: sonnet }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python -m pip install mss pillow psutil websockets
+      - uses: actions/download-artifact@v4
+        with: { name: Jarvis-windows, run-id: 50612800258, github-token: '${{ github.token }}' }
+      - run: Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+      - name: Hand the OIDC request details to the shim
+        run: |
+          New-Item -ItemType Directory -Force C:\jarvis-relay | Out-Null
+          @{ url = $env:ACTIONS_ID_TOKEN_REQUEST_URL; token = $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN } | ConvertTo-Json | Set-Content C:\jarvis-relay\req.json
+      - name: "Suite K scenario 2 + heat (1.6.22)"
+        run: python wintest\jdrive.py k C:\jv\Jarvis out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: heat, path: out }
