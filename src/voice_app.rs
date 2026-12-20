@@ -51,6 +51,8 @@ fn resume_soon(control: &ControlHandle) {
 }
 
 pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>) -> Result<(), Error> {
+    // 1.5.32: read the installed apps in the background now, so "open WhatsApp" opens the app at once.
+    jarvis::commands::launcher::warm();
     let model = model_path();
     let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
     let engine = Engine::start(model.clone(), app.audio.clone(), voice_tx);
@@ -161,11 +163,13 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                 }
                 Ok(SessionEvent::State(SessionState::Terminated)) => {
                     task_busy = false;
+                    jarvis::voice::interim::TASK_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
                     jarvis::testhook::log_always("session", "Terminated");
                     resume_soon(control)
                 }
                 Ok(SessionEvent::State(state)) => {
                     task_busy = !matches!(state, SessionState::Ready | SessionState::Terminated);
+                    jarvis::voice::interim::TASK_RUNNING.store(task_busy, std::sync::atomic::Ordering::Relaxed);
                     jarvis::testhook::log_always("session", format!("{state:?}"))
                 }
                 Err(RecvError::Lagged(_)) => {}
@@ -203,12 +207,26 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                         let _ = control.stop().await;
                         resume_soon(control);
                     }
+                    Effect::PauseTask => {
+                        jarvis::testhook::log_always("pause_task", "voice");
+                        let _ = control.pause().await;
+                    }
+                    Effect::ResumeTask => {
+                        jarvis::testhook::log_always("resume_task", "voice");
+                        let _ = control.resume().await;
+                    }
                     Effect::Fast(fast, text) => match {
                         if early {
                             jarvis::testhook::log_always("early", format!("fast {fast:?}"));
                         }
                         jarvis::testhook::log_always("fast", format!("{fast:?}"));
-                        exec::run(&*app.desktop, &fast).await
+                        // 1.5.1 (Suite K7): "undo that" after Jarvis drew removes the drawing, not Ctrl+Z in the app.
+                        if fast.said == "undone" && control.undo_drawing().await.unwrap_or(false) {
+                            jarvis::testhook::log_always("undo_drawing", "removed");
+                            Outcome::Done
+                        } else {
+                            exec::run(&*app.desktop, &fast).await
+                        }
                     } {
                         Outcome::Done => inputs.push_back(Input::FastDone(fast)),
                         Outcome::NoSuchApp(_) | Outcome::Failed(_) => inputs.push_back(Input::FastMissed(text)),
@@ -225,7 +243,15 @@ pub async fn run(control: &ControlHandle, app: VoiceApp, prompt: Option<String>)
                             Some(url) => jarvis::testhook::log_always("reflex", &url),
                             None => jarvis::testhook::log_always("claude", &text),
                         }
-                        control.command(text).await
+                        // 1.5.1: speaking while paused carries the held task on with the new words, never
+                        // "Tap Resume" (Joel 19 Dec 2026: he had to say the task again).
+                        match control.command(text.clone()).await {
+                            Err(ControlError::Blocked(SessionState::Paused)) => {
+                                let _ = control.resume().await;
+                                control.command(text).await
+                            }
+                            other => other,
+                        }
                     } {
                         Ok(()) => {}
                         Err(ControlError::Blocked(_)) => {

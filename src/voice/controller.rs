@@ -53,6 +53,9 @@ pub enum Effect {
     Claude(String),
     /// "stop": halt the running task, keep listening.
     StopTask,
+    /// 1.5.1: "pause" holds the running task; "resume" carries it on.
+    PauseTask,
+    ResumeTask,
 }
 
 #[derive(Debug, Default)]
@@ -69,6 +72,10 @@ pub struct Controller {
     /// of the same sentence; that late reading started the same task a second time. Once a sentence is final,
     /// readings are ignored until the next one starts (`Hearing`).
     closed: bool,
+    /// Jarvis 1.5.1 (Suite K11): the next sentence started (`Hearing`) before the accurate final of the one
+    /// that already started a task arrived; that final then started the SAME task again. What the unfinished
+    /// sentence did is kept here, briefly, so its late final is matched against it.
+    unfinished: Option<(Acted, Instant)>,
 }
 
 impl Controller {
@@ -120,9 +127,32 @@ impl Controller {
         out.push(self.view());
     }
 
+    /// True when something already acted on this sentence and the new reading should be ignored until the final.
+    /// FIX-CLASS instant-fragment-blocks-the-rest (1.5.20, 1.5.19 K12 runs 1 and 3: the 210 ms pause after "Open a new tab"
+    /// ran Ctrl+T, then the complete "...and go to Wikipedia.org." read at the next pause was ignored until the final,
+    /// 0.9 s later: 2.1 s against 0.56 s when no fragment had acted). A later reading that starts with the words an instant
+    /// command already ran, is a finished sentence, and is a clear page reflex, goes on at once; the final then sees
+    /// the same words and adds nothing.
+    /// OWNER: voice/controller.rs TEST: cargo test --lib instant_fragment_then_reflex
+    fn blocked_by_acted(&self, text: &str) -> bool {
+        match &self.early.acted {
+            Acted::Nothing => false,
+            Acted::Instant(done) => {
+                let Utterance::Command(command) = classify(text) else { return true };
+                let words = tokens(&command);
+                let extends = words.len() > done.len() && done.iter().zip(&words).all(|(a, b)| a.key == b.key);
+                !(extends
+                    && command.trim_end().ends_with(['.', '!', '?'])
+                    && !unsure_early_reading(&command)
+                    && crate::control::reflex_url(&command).is_some())
+            }
+            _ => true,
+        }
+    }
+
     /// An interim reading of a sentence still being spoken. Acts only when it is clearly actionable.
     fn partial(&mut self, text: &str, now: Instant, out: &mut Vec<Effect>) {
-        if !self.listening || self.typing || self.closed || self.early.acted != Acted::Nothing {
+        if !self.listening || self.typing || self.closed || self.blocked_by_acted(text) {
             return;
         }
         match classify(text) {
@@ -131,13 +161,48 @@ impl Controller {
                 out.push(Effect::Heard(text.trim().to_string()));
                 out.push(Effect::StopTask);
             }
+            Utterance::Pause | Utterance::Resume => {}
+            Utterance::Command(command) if super::phrase::is_stop_start(&command) => {
+                // 1.6.5 (K5): "actually, don't do..." stops at once; the final adds any new task said after it.
+                self.early.acted = Acted::Stop;
+                out.push(Effect::Heard(command.trim().to_string()));
+                out.push(Effect::StopTask);
+            }
             Utterance::Command(command) => {
                 let words = tokens(&command);
                 let prev = std::mem::replace(&mut self.early.prev, words.clone());
+                let prev_tail = std::mem::replace(&mut self.early.prev_tail, self.early.in_tail);
+                // 1.5.1 (Suite K4 r8: "Open Instagram, actually no." launched "instagram actually no" at once):
+                // a reading with change-of-mind words or a stutter never acts early, the final decides.
+                if unsure_early_reading(&command) {
+                    return;
+                }
+                // 1.6.9: a message being dictated is never started early; the sentence is held open through pauses.
+                if dictating(&command) {
+                    super::vad::hold_long();
+                    return;
+                }
                 if let Some(fast) = match_text(&command, &self.ctx, now) {
+                    // 1.5.16: find-on-page waits for the pause (tail), so "scroll to the recipe" never fires before
+                    // "on both tabs" is heard.
+                    if fast.said.starts_with(crate::commands::FIND_SAID) {
+                        // A second live reading that grew from the first and ends a sentence acts now, like a task would.
+                        let grew = !prev.is_empty() && prev.len() < words.len() && prev.iter().zip(&words).all(|(a, b)| a.key == b.key);
+                        if grew && command.trim_end().ends_with(['.', '!', '?']) {
+                            self.early.acted = Acted::Instant(words);
+                            out.push(Effect::Heard(command.clone()));
+                            out.push(Effect::Fast(fast, command));
+                        }
+                        return;
+                    }
                     // Keys and scrolling are safe to run at once; a launch or typed text waits for two identical readings.
                     let simple = fast.actions.iter().all(|a| matches!(a, FastAction::Key { .. } | FastAction::Scroll { .. }));
-                    if simple || prev == words {
+                    // FIX-CLASS vad-early-read-vs-sentence-close (1.5.19, K4 without holding interims): a launch is confirmed by two
+                    // identical readings, but never when the first was the early pause (Tail) reading, so "Open Instagram" read
+                    // at 210 ms and again inside the same mid-sentence pause ("...actually no") does not launch. Interims keep
+                    // running, so Claude tasks and stops are not held (1.5.18 K12 median 2.74 s).
+                    // OWNER: voice/controller.rs TEST: cargo test --lib early_tail_reading_never_confirms_a_launch
+                    if simple || (prev == words && !prev_tail) {
                         self.early.acted = Acted::Instant(words);
                         out.push(Effect::Heard(command.clone()));
                         out.push(Effect::Fast(fast, command));
@@ -163,6 +228,21 @@ impl Controller {
                     return;
                 }
                 if let Some(start) = stable_start(&prev, &words) {
+                    // FIX-CLASS early-start-on-a-cut-phrase (1.5.1 speed round 50425790678, 19 Dec 2026; FOUNDER-RULE Joel
+                    // 19 Dec 2026: "we need to get complex tasks done perfectly and quickly"): when the newest reading goes
+                    // past the words two readings agree on, the agreed part ends where an earlier reading was misheard
+                    // ("Draw a rocket with a red" from "...a red button." / "...a red body and blue fins."), and Claude acted
+                    // on half a sentence. Start from the newest reading only when it is a finished sentence; otherwise wait.
+                    // OWNER: voice/controller.rs TEST: cargo test --lib cut_phrase
+                    let start = if start.len() < words.len() {
+                        let finished = text.trim_end().ends_with(['.', '?', '!']);
+                        if !finished || ends_mid_phrase(&words) || unsure_early_reading(&command) {
+                            return;
+                        }
+                        words.clone()
+                    } else {
+                        start
+                    };
                     let said = join(&start);
                     self.early.acted = Acted::Task(start);
                     out.push(Effect::Heard(said.clone()));
@@ -179,29 +259,67 @@ impl Controller {
     /// words that does not end mid-phrase starts its task now, instead of after the 540 ms close and the
     /// accurate final pass. If they carry on talking, the final adds only the new words to the running task.
     fn tail(&mut self, text: &str, now: Instant, out: &mut Vec<Effect>) {
-        if !self.listening || self.typing || self.closed || self.early.acted != Acted::Nothing {
+        self.early.in_tail = true;
+        self.tail_inner(text, now, out);
+        self.early.in_tail = false;
+    }
+
+    fn tail_inner(&mut self, text: &str, now: Instant, out: &mut Vec<Effect>) {
+        if !self.listening || self.typing || self.closed || self.blocked_by_acted(text) {
             return;
         }
         let Utterance::Command(command) = classify(text) else { return self.partial(text, now, out) };
         let words = tokens(&command);
+        // 1.5.16 (Joel 19 Dec 2026 10:40pm yes): a complete find-on-page command runs locally at the pause, with
+        // no Claude call and no wait for the final reading (K1: 3.8 s, 2.2 s of it in Claude).
+        if !ends_mid_phrase(&words)
+            && !unsure_early_reading(&command)
+            && self.meant_for_me(&command, now)
+            && let Some(fast) = match_text(&command, &self.ctx, now)
+            && fast.said.starts_with(crate::commands::FIND_SAID)
+        {
+            self.early.acted = Acted::Instant(words);
+            out.push(Effect::Heard(command.clone()));
+            out.push(Effect::Fast(fast, command));
+            return;
+        }
+        if dictating(&command) {
+            super::vad::hold_long();
+            return;
+        }
         if words.len() < TAIL_MIN_WORDS
             || ends_mid_phrase(&words)
             || !self.meant_for_me(&command, now)
             || crate::control::reflex_url(&command).is_some()
             || match_text(&command, &self.ctx, now).is_some()
+            || unsure_early_reading(&command)
         {
             return self.partial(text, now, out);
         }
         self.early.acted = Acted::Task(words);
         out.push(Effect::Heard(command.clone()));
+        // Jarvis 1.5.15 (Joel 18 Dec 2026 11:12pm: "the tasks that need Claude are under 1.5 seconds"): a task that
+        // starts "scroll down/up ..." scrolls at once while Claude plans the rest (Claude's first words take ~2 s;
+        // 1.5.14 K12/K1: 3.77 s to the first action). A scroll is harmless and Claude still finishes the task.
+        if let Some(fast) = scroll_lead_in(&command) {
+            out.push(Effect::Fast(fast, command.clone()));
+        }
         out.push(Effect::Claude(command));
     }
 
     /// A finished sentence, spoken or typed.
     fn sentence(&mut self, text: &str, spoken: bool, now: Instant, out: &mut Vec<Effect>) {
         self.closed = spoken;
-        let acted = std::mem::take(&mut self.early.acted);
+        let mut acted = std::mem::take(&mut self.early.acted);
         self.early = Early::default();
+        if let Some((late, at)) = self.unfinished.take()
+            && acted == Acted::Nothing
+            && now.saturating_duration_since(at) <= std::time::Duration::from_secs(4)
+            && matches!(&late, Acted::Task(words) | Acted::Instant(words)
+                if words.iter().map(|t| &t.key).eq(tokens(&super::phrase::clean_transcript(text)).iter().map(|t| &t.key)))
+        {
+            acted = late;
+        }
         match classify(text) {
             Utterance::Nothing => out.push(self.view()),
             Utterance::Dismiss => {
@@ -213,6 +331,16 @@ impl Controller {
                 if acted != Acted::Stop {
                     out.push(Effect::StopTask);
                 }
+                out.push(self.view());
+            }
+            Utterance::Pause => {
+                out.push(Effect::Heard(text.trim().to_string()));
+                out.push(Effect::PauseTask);
+                out.push(self.view());
+            }
+            Utterance::Resume => {
+                out.push(Effect::Heard(text.trim().to_string()));
+                out.push(Effect::ResumeTask);
                 out.push(self.view());
             }
             Utterance::Command(command) => {
@@ -288,6 +416,9 @@ impl Controller {
                 VoiceEvent::Hearing => {
                     self.hearing = self.listening && !self.typing;
                     self.hearing_at = Some(now);
+                    if !self.closed && self.early.acted != Acted::Nothing {
+                        self.unfinished = Some((self.early.acted.clone(), now));
+                    }
                     self.closed = false;
                     self.early = Early::default();
                     out.push(self.view());
@@ -306,7 +437,7 @@ impl Controller {
                     }
                     // Whisper doubts there was speech: only the name, a Stop, an instant command or the
                     // first seconds after opening make it count.
-                    let said_name = norm(&text).split(' ').any(|w| matches!(w, "jarvis" | "jervis" | "travis" | "charvis"));
+                    let said_name = norm(&text).split(' ').any(|w| super::phrase::NAME_VARIANTS.contains(&w));
                     let sure = said_name
                         || self.opened_at.is_some_and(|o| self.hearing_at.unwrap_or(now).saturating_duration_since(o) <= GRACE)
                         || matches!(classify(&text), Utterance::Stop)
@@ -331,6 +462,46 @@ impl Controller {
     }
 }
 
+/// Jarvis 1.5.1 (Suite K4, Joel 19 Dec 2026 "change your mind during a message"): the fast first-pass model
+/// heard "Open Instagram, actually no, open YouTube" as "Open Instagram, actually no. Open Instagram, open
+/// Instagram, open Instagram..." and the task started from that reading opened Instagram. A first-pause reading
+/// that changes its mind, or repeats one phrase three times (the fast model looping), is not trusted: the task
+/// waits the moment longer for the accurate final reading.
+fn unsure_early_reading(command: &str) -> bool {
+    let t = format!(" {} ", norm(command));
+    const MIND: &[&str] = &[" actually ", " instead ", " no wait ", " i mean ", " rather ", " scratch that ", " not that ", " change of plan ", " on second thought "];
+    if MIND.iter().any(|m| t.contains(m)) {
+        return true;
+    }
+    // The fast model stuttering at the end ("Open a new tab. Open open"): the reading is not finished.
+    let words: Vec<String> = norm(command).split(' ').map(str::to_owned).collect();
+    if words.len() >= 2 && words[words.len() - 1] == words[words.len() - 2] {
+        return true;
+    }
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    command
+        .split(['.', ',', ';', '!', '?'])
+        .map(norm)
+        .filter(|c| !c.is_empty())
+        .any(|clause| {
+            let n = seen.entry(clause).or_insert(0);
+            *n += 1;
+            *n >= 3
+        })
+}
+
+/// Jarvis 1.6.9 (Joel 20 Dec 2026: "I told it to send you a specific message and I was kind of rambling ... it sent the
+/// first sentence even though I spoke about two paragraphs"): a reading that dictates a message to someone ("message
+/// Alan on Discord saying ...", "tell Madi that ...", "send Jon a text ..."). Such a sentence is not started at a
+/// pause: the endpointer keeps it open through thinking pauses (vad::LONG_HOLD) and Claude gets the whole message.
+/// OWNER: voice/controller.rs TEST: cargo test --lib dictat
+fn dictating(command: &str) -> bool {
+    let t = format!(" {} ", norm(command));
+    const VERBS: &[&str] = &[" message ", " text ", " tell ", " email ", " dm ", " reply ", " write to ", " send "];
+    const CONTENT: &[&str] = &[" saying ", " say ", " that ", " telling ", " asking ", " about ", " to say ", " message "];
+    VERBS.iter().any(|v| t.contains(v)) && (CONTENT.iter().any(|c| t.contains(c)) || t.contains(" tell "))
+}
+
 /// Fewest words for a task started at the first pause.
 const TAIL_MIN_WORDS: usize = 3;
 
@@ -345,6 +516,23 @@ fn ends_mid_phrase(words: &[super::early::Token]) -> bool {
 
 /// The opening words of a reflex command ("go to ...", "open ...", "play ..."): such a sentence is held for
 /// the reflex instead of starting a Claude task from half of it.
+/// Jarvis 1.5.15: "Scroll down to the recipe on both tabs." starts with a plain scroll the screen can do now.
+fn scroll_lead_in(command: &str) -> Option<Fast> {
+    let lower = command.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && *w != "jarvis" && *w != "please")
+        .collect();
+    if words.len() < 3 || words[0] != "scroll" || !matches!(words[1], "down" | "up") {
+        return None;
+    }
+    let up = words[1] == "up";
+    Some(Fast {
+        actions: vec![FastAction::Scroll { up, amount: 3 }],
+        said: format!("scrolled {}", words[1]),
+    })
+}
+
 fn reflex_opening(text: &str) -> bool {
     let lower = text.to_lowercase();
     let lower = lower.trim_start_matches(|c: char| !c.is_alphanumeric());
@@ -358,6 +546,16 @@ fn reflex_opening(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictated_messages_are_held_whole() {
+        for said in ["Message Alan on Discord saying the drawing was great", "tell Madi that we are closed Friday", "send Jon a message about the clinic", "Open Discord and message Alan saying hi"] {
+            assert!(dictating(said), "{said}");
+        }
+        for said in ["open discord", "draw a rocket", "scroll down", "go to mr beast on instagram", "what's the weather"] {
+            assert!(!dictating(said), "{said}");
+        }
+    }
 
     fn heard(c: &mut Controller, text: &str) -> Vec<Effect> {
         c.handle(Input::Voice(VoiceEvent::Heard(text.into())), Instant::now())
@@ -517,19 +715,99 @@ mod tests {
         c.handle(Input::Voice(VoiceEvent::Partial(text.into())), at)
     }
 
+    // Suite K2/K7/K1 (19 Dec 2026): a misheard first reading cut the agreed words mid-phrase and Claude acted on them.
+    #[test]
+    fn cut_phrase_never_starts_a_task_and_the_newest_finished_sentence_does() {
+        for (first, second) in [
+            ("Draw a rocket with a red button.", "Draw a rocket with a red body and blue fins."),
+            ("Draw a green circle in the description.", "Draw a green circle in the middle of the screen."),
+        ] {
+            let mut c = started();
+            let t = Instant::now();
+            c.handle(Input::Voice(VoiceEvent::Hearing), t);
+            partial(&mut c, first, t);
+            let fx = partial(&mut c, second, t);
+            let tasks: Vec<_> = fx.iter().filter_map(|e| if let Effect::Claude(x) = e { Some(x.clone()) } else { None }).collect();
+            assert_eq!(tasks.len(), 1, "{second}: {fx:?}");
+            assert_eq!(tokens(&tasks[0]).len(), tokens(second).len(), "{second}: started on {:?}", tasks[0]);
+        }
+        // 1.5.16: the same cut phrase as a find-on-page runs locally on the grown sentence, both tabs, no Claude.
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        assert!(partial(&mut c, "Scroll down to the recipe.", t).is_empty());
+        let fx = partial(&mut c, "Scroll down to the recipe on both tabs.", t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Fast(f, _) if f.actions.len() == 9)), "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Claude(_))), "{fx:?}");
+        // planted: the newest reading is not a finished sentence -> wait for more
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        partial(&mut c, "Draw a rocket with a red button.", t);
+        assert!(partial(&mut c, "Draw a rocket with a red body and", t).iter().all(|e| !matches!(e, Effect::Claude(_))));
+    }
+
+    #[test]
+    fn early_tail_reading_never_confirms_a_launch() {
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        let fx = c.handle(Input::Voice(VoiceEvent::Tail("Open Instagram.".into())), t);
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Fast(..) | Effect::Claude(_))), "{fx:?}");
+        let fx = partial(&mut c, "Open Instagram.", t);
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Fast(..) | Effect::Claude(_))), "tail + interim must not launch: {fx:?}");
+        let fx = partial(&mut c, "Open Instagram.", t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Fast(..))), "two interims confirm: {fx:?}");
+    }
+
+    #[test]
+    fn instant_fragment_then_reflex() {
+        // 1.5.19 K12 runs 1 and 3: Ctrl+T ran at the first pause; the full sentence at the next pause was ignored until the final.
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        let fx = c.handle(Input::Voice(VoiceEvent::Tail("Open a new tab.".into())), t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Fast(..))), "{fx:?}");
+        let fx = c.handle(Input::Voice(VoiceEvent::Tail("Open a new tab and go to Wikipedia.org.".into())), t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Claude(_))), "the reflex goes on at the second pause: {fx:?}");
+        let fx = c.handle(Input::Voice(VoiceEvent::Heard("Open a new tab and go to Wikipedia.org.".into())), t);
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Fast(..) | Effect::Claude(_))), "the final adds nothing: {fx:?}");
+        // a fragment followed by a change of mind or a non-reflex stays with the final
+        let mut c = started();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        c.handle(Input::Voice(VoiceEvent::Tail("Open a new tab.".into())), t);
+        let fx = c.handle(Input::Voice(VoiceEvent::Tail("Open a new tab, actually no.".into())), t);
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Fast(..) | Effect::Claude(_))), "{fx:?}");
+    }
+
+    #[test]
+    fn a_change_of_mind_reading_never_acts_early() {
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        for _ in 0..2 {
+            let fx = partial(&mut c, "Open Instagram, actually no.", t);
+            assert!(fx.iter().all(|e| !matches!(e, Effect::Fast(..) | Effect::Claude(_))), "{fx:?}");
+        }
+        let fx = c.handle(Input::Voice(VoiceEvent::Tail("Open Instagram, actually no.".into())), t);
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Fast(..) | Effect::Claude(_))), "{fx:?}");
+    }
+
     #[test]
     fn a_task_starts_from_the_stable_words_and_the_final_adds_only_the_rest() {
         let mut c = started();
         let t = Instant::now();
         c.handle(Input::Voice(VoiceEvent::Hearing), t);
         assert!(partial(&mut c, "Find the cheapest flight to Mel", t).iter().all(|e| !matches!(e, Effect::Claude(_))));
+        // 1.5.1: the agreed words ("...flight to") stop mid-phrase, so nothing starts until a finished reading.
+        assert!(partial(&mut c, "Find the cheapest flight to Melbourne next", t).iter().all(|e| !matches!(e, Effect::Claude(_))));
         let fx = partial(&mut c, "Find the cheapest flight to Melbourne next", t);
-        assert!(fx.contains(&Effect::Claude("Find the cheapest flight to".into())), "{fx:?}");
+        assert!(fx.contains(&Effect::Claude("Find the cheapest flight to Melbourne next".into())), "{fx:?}");
         // more partials after the start never start anything else
         assert!(partial(&mut c, "Find the cheapest flight to Melbourne next week and", t).is_empty());
         let fx = heard(&mut c, "Find the cheapest flight to Melbourne next week and book it.");
         let tasks: Vec<_> = fx.iter().filter(|e| matches!(e, Effect::Claude(_))).collect();
-        assert_eq!(tasks, vec![&Effect::Claude("Melbourne next week and book it.".into())]);
+        assert_eq!(tasks, vec![&Effect::Claude("week and book it.".into())]);
     }
 
     // Jarvis 1.3.0: a complete reflex in an interim reading acts at once; the final adds nothing. Planted: a
@@ -555,8 +833,57 @@ mod tests {
 
     // Jarvis 1.4.0: the reading at the first pause starts a Claude task with the whole sentence; the final
     // adds nothing when it says the same (even split differently), only new words when they carried on.
+    #[test]
+    fn a_scroll_task_scrolls_at_once_then_claude_plans_the_rest() {
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        // 1.5.16: "scroll down to the recipe ..." is a local find-on-page now; a scroll task that is not a find keeps the lead-in.
+        let fx = tail(&mut c, "Scroll down until you see the comments.", t);
+        let fast = fx.iter().position(|e| matches!(e, Effect::Fast(f, _) if f.actions == vec![FastAction::Scroll { up: false, amount: 3 }]));
+        let claude = fx.iter().position(|e| matches!(e, Effect::Claude(_)));
+        assert!(fast.is_some() && claude.is_some() && fast < claude, "{fx:?}");
+        assert!(scroll_lead_in("Open the recipe page and scroll down.").is_none());
+        assert!(scroll_lead_in("Scroll down.").is_none());
+    }
+
     fn tail(c: &mut Controller, text: &str, at: Instant) -> Vec<Effect> {
         c.handle(Input::Voice(VoiceEvent::Tail(text.into())), at)
+    }
+
+    #[test]
+    fn a_late_final_after_the_next_sentence_began_does_not_start_the_task_again() {
+        let t = Instant::now();
+        let mut c = started();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        let fx = tail(&mut c, "I want you to draw something.", t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Claude(_))), "{fx:?}");
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        let fx = heard(&mut c, "I want you to draw something.");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Claude(_))), "the late final of the same sentence: {fx:?}");
+        // planted: a genuinely new sentence still goes through
+        let fx = heard(&mut c, "Ask me what to draw first.");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Claude(_))), "{fx:?}");
+    }
+
+    #[test]
+    fn a_changed_mind_or_looping_first_reading_waits_for_the_final() {
+        let t = Instant::now();
+        for reading in [
+            "Open Instagram, actually no. Open Instagram, open Instagram, open Instagram, open Instagram",
+            "Find a chocolate cake recipe, actually make it a cookie recipe",
+            "Open the news site and the weather site instead of the blog",
+        ] {
+            let mut c = started();
+            c.handle(Input::Voice(VoiceEvent::Hearing), t);
+            let fx = tail(&mut c, reading, t);
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Claude(_))), "{reading}: {fx:?}");
+            let fx = heard(&mut c, "Open Instagram. Actually no. Open YouTube.");
+            assert!(fx.iter().any(|e| matches!(e, Effect::Claude(_) | Effect::Fast(..))), "the final starts it: {fx:?}");
+        }
+        assert!(unsure_early_reading("open chrome. open chrome. open chrome."));
+        assert!(unsure_early_reading("Open a new tab. Open open"));
+        assert!(!unsure_early_reading("Find a chocolate cake recipe and a cookie recipe, open each in its own tab"));
     }
 
     #[test]
@@ -572,10 +899,18 @@ mod tests {
         // carried on after the pause: only the new words join the running task
         let mut c = started();
         c.handle(Input::Voice(VoiceEvent::Hearing), t);
-        tail(&mut c, "Message Alan on Discord", t);
+        tail(&mut c, "Draw a red rocket on the screen", t);
+        let fx = heard(&mut c, "Draw a red rocket on the screen with blue fins.");
+        let tasks: Vec<_> = fx.iter().filter(|e| matches!(e, Effect::Claude(_))).collect();
+        assert_eq!(tasks, vec![&Effect::Claude("with blue fins.".into())]);
+        // 1.6.9 (Joel 20 Dec 2026: the message went with only its first sentence): a dictated message never starts at a
+        // pause; the whole message goes in once, at the end.
+        let mut c = started();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        assert!(!tail(&mut c, "Message Alan on Discord", t).iter().any(|e| matches!(e, Effect::Claude(_))));
         let fx = heard(&mut c, "Message Alan on Discord saying the build is done.");
         let tasks: Vec<_> = fx.iter().filter(|e| matches!(e, Effect::Claude(_))).collect();
-        assert_eq!(tasks, vec![&Effect::Claude("saying the build is done.".into())]);
+        assert_eq!(tasks, vec![&Effect::Claude("Message Alan on Discord saying the build is done.".into())]);
     }
 
     #[test]
@@ -604,7 +939,7 @@ mod tests {
         assert!(partial(&mut c, "Open the Instagram page of MrBeast, then scroll down a little.", t).is_empty());
         // the next sentence starts fresh
         c.handle(Input::Voice(VoiceEvent::Hearing), t);
-        assert!(tail(&mut c, "Message Alan on Discord", t).iter().any(|e| matches!(e, Effect::Claude(_))));
+        assert!(tail(&mut c, "Draw a red rocket on the screen", t).iter().any(|e| matches!(e, Effect::Claude(_))));
     }
 
     #[test]
@@ -640,6 +975,21 @@ mod tests {
         }
         let fx = heard(&mut c, "What time is it?");
         assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Claude(_))).count(), 1);
+    }
+
+    #[test]
+    fn change_of_mind_stops_before_the_sentence_ends() {
+        let mut c = started();
+        let t = Instant::now();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        assert!(partial(&mut c, "Actually, don't do", t).contains(&Effect::StopTask));
+        let fx = heard(&mut c, "Actually, don't do that.");
+        assert!(!fx.contains(&Effect::StopTask), "{fx:?}");
+        let mut c = started();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        assert!(partial(&mut c, "No, don't do", t).contains(&Effect::StopTask));
+        let fx = heard(&mut c, "No, don't do that, open YouTube.");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Fast(..) | Effect::Claude(_))), "{fx:?}");
     }
 
     #[test]
@@ -708,4 +1058,23 @@ mod tests {
         let fx = c.handle(Input::Voice(VoiceEvent::Unsure("Jarvis please help me find the mail".into())), t);
         assert!(fx.iter().any(|e| matches!(e, Effect::Claude(_) | Effect::Fast(..))));
     }
+    #[test]
+    fn find_on_page_acts_at_the_pause_without_claude_and_only_once() {
+        let t = Instant::now();
+        let mut c = started();
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        // a live reading of the first half never acts: "on both tabs" may still come
+        assert!(partial(&mut c, "Scroll down to the recipe.", t).is_empty());
+        let fx = tail(&mut c, "Scroll down to the recipe on both tabs.", t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Fast(f, _) if f.actions.len() == 9)), "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Claude(_))), "{fx:?}");
+        // the final reading of the same sentence does nothing more
+        let fx = heard(&mut c, "Scroll down to the recipe on both tabs.");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Fast(..) | Effect::Claude(_))), "{fx:?}");
+        // planted: a Claude task at the pause still goes to Claude
+        c.handle(Input::Voice(VoiceEvent::Hearing), t);
+        let fx = tail(&mut c, "Find the cheapest flight to Melbourne next week.", t);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Claude(_))), "{fx:?}");
+    }
+
 }
