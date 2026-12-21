@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
     hud_top_offset: u32,
 
+    /// 1.6.16: start asleep (hidden) until Ctrl+Shift+Space; what the Windows login start uses.
+    #[arg(long, global = true, hide = true)]
+    background: bool,
+
     /// Without a subcommand, Jarvis starts the voice pill (what a double-click does).
     #[command(subcommand)]
     command: Option<Command>,
@@ -198,6 +202,12 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     let models = routing::build_models(&config)?;
     let desktop = desktop::platform_desktop()?;
     let hud_top_offset = cli.hud_top_offset;
+    // 1.6.16: a login start (--background), or an update while asleep, starts hidden; the pill never flashes up.
+    let background = cli.background || std::env::var_os(selfupdate::START_ASLEEP_ENV).is_some();
+    #[cfg(target_os = "windows")]
+    if background {
+        jarvis::overlay::START_ASLEEP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     match cli.command.take().unwrap() {
         Command::Run {
             prompt,
@@ -213,13 +223,13 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 session(desktop, models, headless, !text_only, hud_top_offset).await?;
             #[cfg(target_os = "windows")]
             let result = if !text_only && !headless {
-                voice_app::run(&control, voice_app::VoiceApp::new(overlay, voice_desktop)?, prompt).await
+                voice_app::run(&control, voice_app::VoiceApp::new(overlay, voice_desktop)?, prompt, background).await
             } else {
                 interactive::run(&control, prompt).await
             };
             #[cfg(not(target_os = "windows"))]
             let result = {
-                let _ = overlay;
+                let _ = (overlay, background);
                 interactive::run(&control, prompt).await
             };
             control.stop().await?;
@@ -284,6 +294,10 @@ fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
     attach_parent_console();
     let cli = Cli::parse();
+    // 1.5.6: the real program waits for the screen to settle after an action; library tests keep the plain capture.
+    jarvis::desktop::stream::enable_settle();
+    jarvis::desktop::stream::enable_batch();
+    jarvis::desktop::capture_thread::enable();
     // Joel 18 Dec 2026: a second copy (run.cmd started again) could not get Ctrl+Space and sat on top of the
     // first. One pill only: the newest start closes every other copy and takes over.
     #[cfg(target_os = "windows")]
