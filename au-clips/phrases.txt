@@ -11,3 +11,7 @@ jarvis_open_claude|Jarvis, open Claude.
 jarvis_close_two|Jarvis, close two tabs.
 jarvis_new_tab|Jarvis, new tab.
 k_weather|Draw today's weather.
+k_tuesday|Now show what it's like on Tuesday.
+k_bondi|Show the weather in Bondi at 7 am tomorrow.
+k_msgalan|Open Discord and message Alan.
+k_msgbody|Hey Alan, open the settings page and tell me if the drawings doubled up again.
