@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 
 pub const DOMAIN: &[u8] = b"skydive-update-v1\n";
 /// Vantage update key, public half (same key pinned in the 0.3.x update.py).
-pub const UPDATE_PUB_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-pub const DEFAULT_URL: &str = "https://update.invalid/jarvis";
+pub const UPDATE_PUB_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const DEFAULT_URL: &str = "https://update.invalid/JJJJJJJJJJJJJJJJJJJJJJJJJJJJ";
 const MAX_APP_ZIP: u64 = 20 * 1024 * 1024;
 const MAX_RUST_ZIP: u64 = 600 * 1024 * 1024;
 pub const OLD_SUFFIX: &str = ".old-update";
@@ -408,8 +408,11 @@ pub fn idle_needed() -> Duration {
     Duration::from_millis(test_env("JARVIS_UPDATE_IDLE_MS").and_then(|v| v.parse().ok()).unwrap_or(20_000))
 }
 
+/// 1.6.16: set on a start that should begin asleep (hidden until the shortcut).
+pub const START_ASLEEP_ENV: &str = "JARVIS_START_ASLEEP";
+
 /// Swaps the staged files in and hands over to the renamed old exe as a start watcher. Ok = this process must exit now.
-pub fn install_now(staged: &Staged) -> Result<(), String> {
+pub fn install_now(staged: &Staged, asleep: bool) -> Result<(), String> {
     let install = install_dir().ok_or("no install folder")?;
     let changed = apply(&staged.dir, &install)?;
     let exe = install.join("jarvis.exe");
@@ -418,7 +421,14 @@ pub fn install_now(staged: &Staged) -> Result<(), String> {
     let list = update_dir(&install).join("changed.json");
     let names: Vec<String> = changed.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     std::fs::write(&list, serde_json::to_string(&names).unwrap_or_default()).map_err(|e| e.to_string())?;
-    let spawned = std::process::Command::new(&watcher)
+    let mut watch = std::process::Command::new(&watcher);
+    // 1.6.16: an update while Jarvis is asleep (hidden) starts the new version asleep too, never popping it up.
+    if asleep {
+        watch.env(START_ASLEEP_ENV, "1");
+    } else {
+        watch.env_remove(START_ASLEEP_ENV);
+    }
+    let spawned = watch
         .args(["update-watch", "--pid", &std::process::id().to_string(), "--version", &staged.version])
         .arg("--dir")
         .arg(&install)
