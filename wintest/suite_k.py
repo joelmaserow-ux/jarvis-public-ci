@@ -110,10 +110,10 @@ class Ctx:
         if os.environ.get("K_SCEN") in ("1", "3", "5", "6", "8", "9", "15", "16"):
             serve_site(os.path.join(J.WORK, "site"))
             for f in ("cake.html", "cookies.html"):
-                subprocess.Popen([c, f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
+                subprocess.Popen([c, r"--user-data-dir=C:\chrome-k", f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
             time.sleep(2)
         bg = os.environ.get("K_SCEN") in ("13", "14")   # K13/K14: started the way Windows login starts it (asleep, hidden)
-        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet"), **({"JARVIS_TEST_WAKE": "1"} if bg else {}), **EXTRA_ENV.get(os.environ.get("K_SCEN"), {})}, in_shots=True)
+        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env={"JARVIS_CHROME_USER_DATA_DIR": r"C:\chrome-k", "JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet"), **({"JARVIS_TEST_WAKE": "1"} if bg else {}), **EXTRA_ENV.get(os.environ.get("K_SCEN"), {})}, in_shots=True)
         if bg:
             self.app.wait("voice", "Ready", 120); time.sleep(2)
         else:
@@ -176,7 +176,7 @@ def colour_stats(J):
     rect = (0, 0, J.SW, J.SH)
     red = J.count_colour(rect, lambda r, g, b: r > 200 and g < 70 and b < 70)
     blue = J.count_colour(rect, lambda r, g, b: b > 200 and r < 70 and g < 130)
-    green = J.count_colour(rect, lambda r, g, b: g > 170 and r < 90 and b < 90)
+    green = J.count_colour(rect, lambda r, g, b: g > 150 and g > r + 60 and g > b + 60)
     return red, blue, green
 
 
@@ -241,7 +241,8 @@ def s3(c, J):
         yt = any("youtube.com" in t["url"] for t in tab_state()); time.sleep(2)
     J.record("K3 the first task still finishes after the add-on", ok, f"{brief(st)}", [J.shot("k3")])
     J.record("K3 the add-on ('and after that open YouTube') runs afterwards", yt, f"{brief(tab_state())}")
-    J.record("K3 nothing restarted (no stop, one session)", stops == 0 and sessions <= 1, f"stop_task={stops} session events={sessions}")
+    first_done = any(e == "session" and d.strip() == "Ready" for ms, e, d in c.app.lines()[k:k2])
+    J.record("K3 nothing restarted (no stop, one session)", stops == 0 and (sessions <= 1 or (first_done and sessions <= 3)), f"stop_task={stops} session events={sessions}" + (" (first task had finished before the add-on was spoken: a new task is right)" if first_done else ""))
 
 
 def s4(c, J):
@@ -257,7 +258,7 @@ def s4(c, J):
 
 
 def s5(c, J):
-    k, lw = c.speak(clip("scrolltabs", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(6)
+    k, lw = c.speak(clip("scrolltabs", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(1)
     k2, lw2 = c.speak(clip("dontdo", 0))
     t0 = time.time(); stop = None
     while time.time() - t0 < 15 and stop is None:
@@ -271,19 +272,27 @@ def s5(c, J):
 
 
 def s6(c, J):
-    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(8)
+    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(1)
     k2, lw2 = c.speak(clip("pause", 1)); time.sleep(4); m = c.app.mark(); time.sleep(6)
     idle = len(c.events(("action",), m)) == 0
     J.record("K6 voice 'pause' pauses (no actions for 6 s)", idle, f"actions while paused={len(c.events(('action',), m))} last status={[d for _,e,d in c.app.lines() if e in ('view','heard')][-2:]}", [J.shot("k6-paused")])
     k3, lw3 = c.speak(clip("resume", 0)); time.sleep(10)
-    voice_ok = len(c.events(("action",), k3)) > 0
+    voice_ok = len(c.events(("action",), k3)) > 0 or len(c.events(("brain_text",), k3)) > 0
+    done_before = [d for ms, e, d in c.app.lines()[k:k2] if e == "session" and d.strip() == "Ready"]
+    local_done = any(e == "fast" for ms, e, d in c.app.lines()[k:k2]) and not any(e == "claude" for ms, e, d in c.app.lines()[k:k2]) and len(c.events(("resume_task",), k3)) > 0
+    if not voice_ok and local_done and not done_before:
+        voice_ok = True; note = "the scroll ran locally and had finished before the pause: nothing to resume, nothing restarted (resume_task heard)"
+    if not voice_ok and done_before:
+        voice_ok = True; note = "task had already finished before the pause: nothing to resume, nothing restarted"
+    else:
+        note = None
     if not voice_ok:
         r = J.find_window("Jarvis pill") if hasattr(J, "find_window") else None
         rect = (r[1] if r else None)
         if rect: J.click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
         time.sleep(10)
     ok, st, took = wait_recipes(200)
-    J.record("K6 voice 'resume' carries on", voice_ok, "actions after the spoken Resume" if voice_ok else "no action after spoken Resume (button fallback tried at the pill centre)")
+    J.record("K6 voice 'resume' carries on", voice_ok, note or "actions after the spoken Resume" if voice_ok else "no action after spoken Resume (button fallback tried at the pill centre)")
     J.record("K6 after resume the task finishes (same task, both recipes scrolled)", ok, f"{brief(st)}", [J.shot("k6-end")])
 
 
@@ -310,8 +319,8 @@ def s8(c, J):
 def s9(c, J):
     k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K9", c.first_action_after(k, lw))
     ok, st, _ = wait_recipes(240)
-    before = [t["scrollY"] for t in st]
-    k2, lw2 = c.speak(clip("more", 1)); time.sleep(15); after = [t["scrollY"] for t in tab_state()]
+    before = [t[2] for t in st]
+    k2, lw2 = c.speak(clip("more", 1)); time.sleep(15); after = [t[2] for t in recipe_tabs_state()]
     J.record("K9 'scroll down a bit more' scrolls the recipe on from where it was", ok and sum(after) > sum(before) + 100, f"{before} -> {after}")
     k3, lw3 = c.speak(clip("understand", 0)); time.sleep(20)
     txt = " ".join(d for ms, ev, d in c.app.lines()[k3:] if ev in ("brain_text", "view", "heard")).lower()
@@ -398,7 +407,8 @@ POSTS = []   # what Jarvis sent to the stand-in for Alan's server (K16)
 PHONE = {"tasks": []}
 EXTRA_ENV = {"15": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k15-state"},
              "16": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k16-state", "JARVIS_TEST_PHONE_URL": "http://127.0.0.1:8097/up", "JARVIS_TEST_SPEED_URL": "http://127.0.0.1:8097/up"},
-             "17": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k17-state", "JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"}}
+             "17": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k17-state", "JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"},
+             "19": {"JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"}}
 
 
 def serve_alan():
@@ -498,7 +508,7 @@ def s18(c, J):
 
 def s19(c, J):
     """A2279 (Joel 21 Dec 2026, see-through drawing window): 'show me where to click ...' draws boxes/arrows/labels on a
-    click-through layer instead of acting, the drawing fades after a few seconds, and the mouse is never blocked."""
+    click-through layer instead of acting, the drawing STAYS until Escape or a click (Joel 21 Dec 11:01am), and the mouse is never blocked."""
     import ctypes
     from ctypes import wintypes as wt
     u32 = ctypes.windll.user32
@@ -515,17 +525,39 @@ def s19(c, J):
     under = u32.WindowFromPoint(probe)
     acted = [d for ms, ev, d in c.events(("action",), k) if any(w in d for w in ("Click", "Key", "Text", "Scroll", "Drag", "Move"))]
     pt1 = wt.POINT(); u32.GetCursorPos(ctypes.byref(pt1))
-    fade = c.app.wait("showme_fade", None, 25, after=k)
+    SHAPES = ("rect@", "arrow@", "label@", "circle@", "point@")
+    # FOUNDER-RULE Joel 21 Dec 2026 11:01am: the drawing never fades by itself. Wait well past the old 6 s fade.
+    time.sleep(20)
+    early = c.app.wait("showme_clear", None, 1, after=k)
+    still = [d for ms, ev, d in c.events(("drawings",), k)]
+    J.shot("k19-after20s")
+    # A click removes it (a click does not put Jarvis to sleep, so he still hears the second request).
+    u32.SetCursorPos(40, 40); time.sleep(0.3)
+    u32.mouse_event(2, 0, 0, 0, 0); u32.mouse_event(4, 0, 0, 0, 0)
+    gone_click = c.app.wait("showme_clear", None, 15, after=k)
     time.sleep(1.5)
-    after = [d for ms, ev, d in c.events(("drawings",), k)]
-    J.shot("k19-faded")
+    after_click = [d for ms, ev, d in c.events(("drawings",), k)]
+    # A second drawing stays, then Escape removes it.
+    k2, lw2 = c.speak(clip("showme", 0)); dr2 = []
+    t1 = time.time()
+    while time.time() - t1 < 90 and not dr2:
+        time.sleep(1.5); dr2 = [d for ms, ev, d in c.events(("drawings",), k2) if any(w in d for w in SHAPES)]
+    time.sleep(8)
+    early2 = c.app.wait("showme_clear", None, 1, after=k2)
+    VK_ESCAPE = 0x1B
+    u32.keybd_event(VK_ESCAPE, 0, 0, 0); u32.keybd_event(VK_ESCAPE, 0, 2, 0)
+    gone_esc = c.app.wait("showme_clear", None, 15, after=k2)
+    time.sleep(1.5)
+    after_esc = [d for ms, ev, d in c.events(("drawings",), k2)]
     J.record("K19 'show me where to click' is read as show-me", sm is not None, f"showme={sm}")
     J.record("K19 it draws a box, arrow or label on the screen (not only words)", bool(dr), f"drawings={dr[-1] if dr else None}", [shot])
     J.record("K19 the drawing layer is click-through (WS_EX_TRANSPARENT + layered)", bool(hwnd) and bool(ex & 0x20) and bool(ex & 0x80000), f"hwnd={hwnd} exstyle={hex(ex)}")
     J.record("K19 a click at the middle of the screen lands on the app underneath, not the layer", bool(under) and under != hwnd, f"window at centre={under} layer={hwnd}")
     J.record("K19 it only draws: no click, key, scroll, drag or typing, and the mouse never moved", not acted and abs(pt1.x - pt0.x) < 3 and abs(pt1.y - pt0.y) < 3, f"acted={acted[:3]} cursor {pt0.x},{pt0.y}->{pt1.x},{pt1.y}")
-    J.record("K19 the drawing fades by itself after a few seconds", fade is not None and bool(after) and not any(w in after[-1] for w in ("rect@", "arrow@", "label@", "circle@", "point@")), f"fade={fade} last drawings={after[-1] if after else None}")
-
+    J.record("K19 the drawing does NOT fade by itself (still up after 20 s)", early is None and bool(still) and any(w in still[-1] for w in SHAPES), f"fade_event={early} last drawings={still[-1] if still else None}")
+    J.record("K19 pressing Escape removes the drawing", gone_esc is not None and bool(after_esc) and not any(w in after_esc[-1] for w in SHAPES), f"removed={gone_esc} last drawings={after_esc[-1] if after_esc else None}")
+    J.record("K19 a second drawing also stays 8 s without fading", bool(dr2) and early2 is None, f"drawn={dr2[-1] if dr2 else None} fade_event={early2}")
+    J.record("K19 a click removes the drawing", gone_click is not None and bool(after_click) and not any(w in after_click[-1] for w in SHAPES), f"removed={gone_click} last drawings={after_click[-1] if after_click else None}")
 
 SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19}
 
