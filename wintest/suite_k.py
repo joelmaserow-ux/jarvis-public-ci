@@ -569,7 +569,8 @@ def s20(c, J):
     draws2 = [d for ms, ev, d in c.events(("svg_draw",), k2)]
     reps = c.events(("svg_replace",), k2)
     # One picture on screen: either it was edited in place, or the new drawing replaced the old one (never both up).
-    one = bool(ch) and (not draws2 or bool(reps)) and n2 <= max(n1, 1) + 2
+    # An added part (draw add:true) is fine; a second whole picture is not (object count may not jump by a copy).
+    one = bool(ch) and n2 <= max(n1, 1) + 2
     J.record("K20 'now show Tuesday' changes the drawing, never a second copy on top", one,
              f"changes={[e for ms, e, d in ch]} replace={len(reps)} svg objects today={n1} after={n2} screen={last2}", [J.shot("k20-tuesday")])
     k3, lw3 = c.speak(clip("bondi", 0)); t0 = time.time(); ch3 = []
@@ -577,8 +578,10 @@ def s20(c, J):
         time.sleep(2); ch3 = c.events(("svg_draw", "svg_edit"), k3)
     time.sleep(4); n3, last3 = svg_ids()
     reps3 = c.events(("svg_replace",), k3); draws3 = c.events(("svg_draw",), k3)
-    J.record("K20 'weather in Bondi at 7 am tomorrow' is drawn (edit or replace, one picture)", bool(ch3) and (not draws3 or bool(reps3)),
-             f"changes={[(e, d[:120]) for ms, e, d in ch3]} svg objects={n3} screen={last3}", [J.shot("k20-bondi")])
+    said3 = " ".join(d for ms, e, d in c.events(("brain_text",), k3)).lower()
+    J.record("K20 'weather in Bondi at 7 am tomorrow' is looked up and drawn for Bondi (one picture, never 'already on screen')",
+             bool(ch3) and "bondi" in said3 and "already on screen" not in said3 and n3 <= max(n2, 1) + 3,
+             f"changes={[(e, d[:120]) for ms, e, d in ch3]} svg objects={n3} said={said3[:200]} screen={last3}", [J.shot("k20-bondi")])
     # The message: 'open Discord and message Alan', then the words of the message. They must never be acted on.
     k4, lw4 = c.speak(clip("msgalan", 1)); time.sleep(4)
     k5, lw5 = c.speak(clip("msgbody", 0)); time.sleep(60)
