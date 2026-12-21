@@ -36,6 +36,37 @@ fn close_tabs() {
 }
 
 #[test]
+fn close_other_tabs_never_closes_the_one_on_screen() {
+    // Joel's laptop log, 21 Dec 2026 7:02pm: "Can you close the other tabs?" pressed Ctrl+W on the weather tab.
+    let c = Context::new();
+    for t in [
+        "Can you close the other tabs?",
+        "I said to close the other tabs.",
+        "close other tabs",
+        "close the rest of the tabs",
+        "close all tabs except this one",
+        "close every tab but this one",
+        "close the 2 other tabs",
+        "close all the other tabs",
+        "close the youtube tab",
+        "close the weather tab",
+        "I said the other tabs, not the one you were on.",
+        "no, close the tab",
+        "scroll down but not too much",
+        "copy only the first line",
+        "minimise everything except Chrome",
+        "close the window but keep Chrome",
+        "I meant go back",
+    ] {
+        assert_eq!(k(t, &c), None, "{t} must go to Claude, not Ctrl+W");
+    }
+    // plain counts still instant
+    assert_eq!(k("close the tab", &c), one_key("ctrl+w", 1));
+    assert_eq!(k("close the last tab", &c), one_key("ctrl+w", 1));
+    assert_eq!(k("close two tabs", &c), one_key("ctrl+w", 2));
+}
+
+#[test]
 fn reopen_uses_context() {
     let mut c = Context::new();
     let now = Instant::now();
@@ -149,4 +180,20 @@ fn matching_is_fast() {
     }
     // 0.5 ms each in the Python test; debug builds on a slow CI box get 5 ms.
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn find_on_page_runs_locally_and_leaves_places_and_apps_alone() {
+    let c = Context::new();
+    let f = match_text("Scroll down to the recipe on both tabs.", &c, Instant::now()).unwrap();
+    assert_eq!(f.said, "scrolled to recipe on both tabs");
+    assert_eq!(f.actions.len(), 9, "{:?}", f.actions);
+    assert_eq!(f.actions[1], FastAction::Type("recipe".into()));
+    let one = match_text("Jarvis, scroll to the ingredients section please", &c, Instant::now()).unwrap();
+    assert_eq!(one.said, "scrolled to ingredients");
+    assert_eq!(one.actions.len(), 4);
+    // planted: places, vague targets, apps and plain scrolling are not finds
+    for p in ["scroll to the top", "scroll down to the bottom of the page", "scroll down", "go to youtube", "scroll to it", "scroll down to the recipe and then open youtube"] {
+        assert!(match_text(p, &c, Instant::now()).is_none_or(|f| !f.said.starts_with(crate::commands::FIND_SAID)), "{p}");
+    }
 }
