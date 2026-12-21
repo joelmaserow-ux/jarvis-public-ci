@@ -398,7 +398,8 @@ POSTS = []   # what Jarvis sent to the stand-in for Alan's server (K16)
 PHONE = {"tasks": []}
 EXTRA_ENV = {"15": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k15-state"},
              "16": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k16-state", "JARVIS_TEST_PHONE_URL": "http://127.0.0.1:8097/up", "JARVIS_TEST_SPEED_URL": "http://127.0.0.1:8097/up"},
-             "17": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k17-state", "JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"}}
+             "17": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k17-state", "JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"},
+             "19": {"JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"}}
 
 
 def serve_alan():
@@ -498,7 +499,7 @@ def s18(c, J):
 
 def s19(c, J):
     """A2279 (Joel 21 Dec 2026, see-through drawing window): 'show me where to click ...' draws boxes/arrows/labels on a
-    click-through layer instead of acting, the drawing fades after a few seconds, and the mouse is never blocked."""
+    click-through layer instead of acting, the drawing STAYS until Escape or a click (Joel 21 Dec 11:01am), and the mouse is never blocked."""
     import ctypes
     from ctypes import wintypes as wt
     u32 = ctypes.windll.user32
@@ -515,17 +516,39 @@ def s19(c, J):
     under = u32.WindowFromPoint(probe)
     acted = [d for ms, ev, d in c.events(("action",), k) if any(w in d for w in ("Click", "Key", "Text", "Scroll", "Drag", "Move"))]
     pt1 = wt.POINT(); u32.GetCursorPos(ctypes.byref(pt1))
-    fade = c.app.wait("showme_fade", None, 25, after=k)
+    SHAPES = ("rect@", "arrow@", "label@", "circle@", "point@")
+    # FOUNDER-RULE Joel 21 Dec 2026 11:01am: the drawing never fades by itself. Wait well past the old 6 s fade.
+    time.sleep(20)
+    early = c.app.wait("showme_clear", None, 1, after=k)
+    still = [d for ms, ev, d in c.events(("drawings",), k)]
+    J.shot("k19-after20s")
+    # A click removes it (a click does not put Jarvis to sleep, so he still hears the second request).
+    u32.SetCursorPos(40, 40); time.sleep(0.3)
+    u32.mouse_event(2, 0, 0, 0, 0); u32.mouse_event(4, 0, 0, 0, 0)
+    gone_click = c.app.wait("showme_clear", None, 15, after=k)
     time.sleep(1.5)
-    after = [d for ms, ev, d in c.events(("drawings",), k)]
-    J.shot("k19-faded")
+    after_click = [d for ms, ev, d in c.events(("drawings",), k)]
+    # A second drawing stays, then Escape removes it.
+    k2, lw2 = c.speak(clip("showme", 0)); dr2 = []
+    t1 = time.time()
+    while time.time() - t1 < 90 and not dr2:
+        time.sleep(1.5); dr2 = [d for ms, ev, d in c.events(("drawings",), k2) if any(w in d for w in SHAPES)]
+    time.sleep(8)
+    early2 = c.app.wait("showme_clear", None, 1, after=k2)
+    VK_ESCAPE = 0x1B
+    u32.keybd_event(VK_ESCAPE, 0, 0, 0); u32.keybd_event(VK_ESCAPE, 0, 2, 0)
+    gone_esc = c.app.wait("showme_clear", None, 15, after=k2)
+    time.sleep(1.5)
+    after_esc = [d for ms, ev, d in c.events(("drawings",), k2)]
     J.record("K19 'show me where to click' is read as show-me", sm is not None, f"showme={sm}")
     J.record("K19 it draws a box, arrow or label on the screen (not only words)", bool(dr), f"drawings={dr[-1] if dr else None}", [shot])
     J.record("K19 the drawing layer is click-through (WS_EX_TRANSPARENT + layered)", bool(hwnd) and bool(ex & 0x20) and bool(ex & 0x80000), f"hwnd={hwnd} exstyle={hex(ex)}")
     J.record("K19 a click at the middle of the screen lands on the app underneath, not the layer", bool(under) and under != hwnd, f"window at centre={under} layer={hwnd}")
     J.record("K19 it only draws: no click, key, scroll, drag or typing, and the mouse never moved", not acted and abs(pt1.x - pt0.x) < 3 and abs(pt1.y - pt0.y) < 3, f"acted={acted[:3]} cursor {pt0.x},{pt0.y}->{pt1.x},{pt1.y}")
-    J.record("K19 the drawing fades by itself after a few seconds", fade is not None and bool(after) and not any(w in after[-1] for w in ("rect@", "arrow@", "label@", "circle@", "point@")), f"fade={fade} last drawings={after[-1] if after else None}")
-
+    J.record("K19 the drawing does NOT fade by itself (still up after 20 s)", early is None and bool(still) and any(w in still[-1] for w in SHAPES), f"fade_event={early} last drawings={still[-1] if still else None}")
+    J.record("K19 pressing Escape removes the drawing", gone_esc is not None and bool(after_esc) and not any(w in after_esc[-1] for w in SHAPES), f"removed={gone_esc} last drawings={after_esc[-1] if after_esc else None}")
+    J.record("K19 a second drawing also stays 8 s without fading", bool(dr2) and early2 is None, f"drawn={dr2[-1] if dr2 else None} fade_event={early2}")
+    J.record("K19 a click removes the drawing", gone_click is not None and bool(after_click) and not any(w in after_click[-1] for w in SHAPES), f"removed={gone_click} last drawings={after_click[-1] if after_click else None}")
 
 def s20(c, J):
     """1.6.26 (Joel 21 Dec 2026 laptop test): weather today, then 'Tuesday' drew a second sun/cloud/label on top; 'Bondi at
