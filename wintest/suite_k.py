@@ -3,7 +3,7 @@ Windows' US voices for K10), the real Claude Code through the public-CI relay (s
 real Chrome on a clean profile (remote debugging port only to READ tabs and scroll positions), real mouse and screen.
 One scenario per job: K_SCEN=1..12. Every scenario records last-word-to-first-action in seconds, raw and minus the measured
 US-to-Sydney hop to the relay (K_HOP). Typed input is used nowhere unless a scenario says so."""
-import json, os, struct, subprocess, sys, time, wave, urllib.request, glob, shutil
+import json, os, re, struct, subprocess, sys, time, wave, urllib.request, glob, shutil
 
 J = None      # the jdrive module
 CDP = "http://127.0.0.1:9222"
