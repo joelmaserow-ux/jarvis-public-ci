@@ -46,8 +46,11 @@ pub(super) fn drain() -> Vec<Fx> {
 const TRAIL: Duration = Duration::from_millis(500);
 const PULSE: Duration = Duration::from_millis(550);
 const KEY_FLASH: Duration = Duration::from_millis(800);
-/// The ring stays this long after Jarvis's last action, then fades away.
+/// The ring stays bright this long after Jarvis's last action, then dims to its resting look.
 const LINGER: Duration = Duration::from_millis(1800);
+/// Jarvis 1.5.33 (Joel 20 Dec 2026 11:39am: "I want the mouse to always be on screen when Jarvis is open. It kind
+/// of reminds me that he's on there"): the ring never disappears while Jarvis runs; idle it rests at this strength.
+const REST: f32 = 0.6;
 const FADE: Duration = Duration::from_millis(500);
 const REPAINT: Duration = Duration::from_millis(25);
 const PAD: i32 = 64;
@@ -98,13 +101,28 @@ impl Fxs {
         }
     }
 
-    pub(super) fn active(&self, now: Instant) -> bool {
-        self.pos.is_some() && self.last_event.is_some_and(|t| now.saturating_duration_since(t) < LINGER)
+    /// The ring is on screen whenever Jarvis knows where its pointer is (it never times out).
+    pub(super) fn active(&self, _now: Instant) -> bool {
+        self.pos.is_some()
+    }
+
+    /// Bright and animating (just acted) rather than resting.
+    fn lively(&self, now: Instant) -> bool {
+        self.last_event.is_some_and(|t| now.saturating_duration_since(t) < LINGER)
     }
 
     /// Time to paint a new frame: the first one after being hidden, then every REPAINT.
+    /// A resting ring is painted once more after it dims, then left alone (no idle repainting).
     pub(super) fn due(&self, now: Instant) -> bool {
-        !self.shown || self.painted.is_none_or(|p| now.saturating_duration_since(p) >= REPAINT)
+        if !self.shown {
+            return true;
+        }
+        let Some(p) = self.painted else { return true };
+        if now.saturating_duration_since(p) < REPAINT {
+            return false;
+        }
+        let rest_from = self.last_event.map(|t| t + LINGER);
+        self.lively(now) || rest_from.is_none_or(|r| p < r)
     }
 
     pub(super) fn painted(&mut self, now: Instant) {
@@ -121,15 +139,14 @@ impl Fxs {
     pub(super) fn render(&mut self, now: Instant, workspace: Rect) -> Option<(Pixmap, Rect)> {
         self.expire(now);
         let (px, py) = self.pos?;
-        let since = now.saturating_duration_since(self.last_event?);
+        let since = self.last_event.map_or(LINGER, |t| now.saturating_duration_since(t));
+        // Bright for LINGER, then dims over FADE to REST and stays there.
         let fade = if since + FADE > LINGER {
-            (LINGER.saturating_sub(since).as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0)
+            let t = (LINGER.saturating_sub(since).as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0);
+            REST + (1.0 - REST) * t
         } else {
             1.0
         };
-        if fade <= 0.0 {
-            return None;
-        }
         let mut points: Vec<(i32, i32)> = self.trail.iter().map(|t| (t.0, t.1)).collect();
         points.push((px, py));
         points.extend(self.clicks.iter().map(|c| (c.0, c.1)));
@@ -255,12 +272,20 @@ mod tests {
     }
 
     #[test]
-    fn fades_out_after_linger() {
+    fn ring_stays_on_screen_dimmed_when_idle() {
         let now = Instant::now();
         let mut fx = Fxs::new();
         fx.feed(now, Fx::Move(50, 50));
         assert!(fx.active(now + Duration::from_millis(1000)));
-        assert!(!fx.active(now + LINGER + Duration::from_millis(5)));
+        let idle = now + LINGER + FADE + Duration::from_secs(600);
+        assert!(fx.active(idle), "never times out");
+        let (img, b) = fx.render(idle, WS).expect("resting ring");
+        assert!(opaque_near(&img, b, 50, 50));
+        // painted once at rest, then no idle repainting
+        fx.painted(idle);
+        assert!(!fx.due(idle + Duration::from_secs(5)));
+        fx.feed(idle + Duration::from_secs(6), Fx::Move(60, 60));
+        assert!(fx.due(idle + Duration::from_secs(7)));
     }
 
     #[test]
