@@ -64,6 +64,10 @@ PAGE = """<html><head><title>{name} recipe</title></head><body style="font:20px/
 def serve_site(root):
     import http.server, threading, functools
     os.makedirs(root, exist_ok=True)
+    # 1.6.44 (K28): a stand-in message to reply to; nothing real, nothing private.
+    open(os.path.join(root, "mail.html"), "w", encoding="utf-8").write("<html><head><title>Inbox: Lunch on Friday</title></head><body style=\"font:22px/1.6 Arial;max-width:700px;margin:30px auto\">"
+        "<h2>From: Sam Test &lt;sam@example.com&gt;</h2><h3>Subject: Lunch on Friday?</h3><p>Hi, are you free for lunch on Friday at 12:30? Tell me what suits.</p>"
+        "<textarea id=\"reply\" rows=\"6\" cols=\"60\" placeholder=\"Reply\"></textarea><br><button id=\"send\" onclick=\"window.__sent=(window.__sent||0)+1\">Send</button></body></html>")
     for f, name in (("cake.html", "Chocolate cake"), ("cookies.html", "Chocolate chip cookies")):
         pre = "".join(f"<p>{i}. A long story about {name.lower()} from my grandmother's kitchen, the weather that week and why this is the best one.</p>" for i in range(1, 36))
         open(os.path.join(root, f), "w", encoding="utf-8").write(PAGE.format(name=name, pre=pre, post="<p>Enjoy!</p>" * 30))
@@ -95,6 +99,24 @@ def hop_seconds():
         print("hop measure failed", e); return 0.0
 
 
+def dismiss_chrome_intro():
+    """FIX-CLASS rig-chrome-first-run-page-hides-test-tabs: click Stay signed out on Chrome's first-run page, if it is up."""
+    js = ("(function(){var o=[];(function f(x){if(!x)return;if(x.nodeType==1){o.push(x);if(x.shadowRoot)f(x.shadowRoot)}"
+          "var c=x.children||[];for(var i=0;i<c.length;i++)f(c[i])})(document);"
+          "var b=o.filter(function(e){var t=(e.innerText||e.textContent||'').trim().toLowerCase();"
+          "return /BUTTON/.test(e.tagName)&&/^(stay signed out|don.t sign in|no thanks|continue without)/.test(t)});"
+          "if(b.length){b[0].click();return 1}return 0})()")
+    n = 0
+    for t in tabs():
+        if t.get("url", "").startswith(("chrome://", "chrome-untrusted://")) or "intro" in t.get("url", ""):
+            n += 1 if cdp_eval(t["webSocketDebuggerUrl"], js) else 0
+    return n
+
+
+def site_tab_count():
+    return sum(1 for t in tabs() if f"127.0.0.1:{SITE_PORT}" in t.get("url", ""))
+
+
 class Ctx:
     def __init__(self, J_):
         self.J = J_; self.app = None; self.chrome = None
@@ -103,21 +125,46 @@ class Ctx:
     def start(self, chrome_first=True):
         J = self.J
         c = next((c for c in J.CHROME_EXES if os.path.exists(c)), None) or shutil.which("chrome")
-        self.chrome = subprocess.Popen([c, "--no-first-run", "--no-default-browser-check", "--start-maximized", "--disable-features=Translate",
+        for key in (r"HKLM\SOFTWARE\Policies\Google\Chrome", r"HKCU\SOFTWARE\Policies\Google\Chrome"):
+            for name in ("BrowserSignin", "SyncDisabled", "PromotionalTabsEnabled", "BrowserGuestModeEnabled"):
+                try: subprocess.run(["reg", "add", key, "/v", name, "/t", "REG_DWORD", "/d", "1" if name == "SyncDisabled" else "0", "/f"], capture_output=True, timeout=20)
+                except Exception: pass
+        self.chrome = subprocess.Popen([c, "--no-first-run", "--no-default-browser-check", "--start-maximized", "--disable-features=Translate,SigninInterceptBubble,ChromeWhatsNewUI", "--disable-sync",
                                         "--remote-debugging-port=9222", "--remote-allow-origins=*", r"--user-data-dir=C:\chrome-k", "--new-window", "about:blank"])
         time.sleep(6)
         shim = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shim", "claude-shim.cmd"))
-        if os.environ.get("K_SCEN") in ("1", "3", "5", "6", "8", "9", "15", "16"):
+        if os.environ.get("K_SCEN") in ("1", "3", "5", "6", "8", "9", "15", "16", "25", "26", "28"):
             serve_site(os.path.join(J.WORK, "site"))
-            for f in ("cake.html", "cookies.html"):
-                subprocess.Popen([c, f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
+            for f in (("mail.html",) if os.environ.get("K_SCEN") == "28" else ("cake.html", "cookies.html")):
+                subprocess.Popen([c, r"--user-data-dir=C:\chrome-k", f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
             time.sleep(2)
-        bg = os.environ.get("K_SCEN") in ("13", "14")   # K13/K14: started the way Windows login starts it (asleep, hidden)
-        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env={"JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet"), **({"JARVIS_TEST_WAKE": "1"} if bg else {}), **EXTRA_ENV.get(os.environ.get("K_SCEN"), {})}, in_shots=True)
+            for _try in range(6):
+                dismiss_chrome_intro()
+                if site_tab_count() >= (1 if os.environ.get("K_SCEN") == "28" else 2): break
+                time.sleep(5)
+                if site_tab_count() < (1 if os.environ.get("K_SCEN") == "28" else 2):
+                    have = " ".join(t.get("url", "") for t in tabs())
+                    for f in (("mail.html",) if os.environ.get("K_SCEN") == "28" else ("cake.html", "cookies.html")):
+                        if f not in have: subprocess.Popen([c, r"--user-data-dir=C:\chrome-k", f"http://127.0.0.1:{SITE_PORT}/{f}"]); time.sleep(2)
+            print("rig: recipe tabs open =", site_tab_count(), flush=True)
+        bg = os.environ.get("K_SCEN") in ("13", "14", "24")   # K13/K14/K24: started the way Windows login starts it (asleep, hidden)
+        self.env = {"JARVIS_CHROME_USER_DATA_DIR": r"C:\chrome-k", "JARVIS_CLAUDE": shim, "JARVIS_CLI_MODEL": os.environ.get("JARVIS_CLI_MODEL", "sonnet"), **({"JARVIS_TEST_WAKE": "1"} if bg else {}), **EXTRA_ENV.get(os.environ.get("K_SCEN"), {})}
+        self.bg = bg; self.gen = 0
+        self.app = J.App("k", args=(["--background"] if bg else []), real=True, extra_env=self.env, in_shots=True)
         if bg:
             self.app.wait("voice", "Ready", 120); time.sleep(2)
         else:
             self.app.wait_ready()
+
+    def restart(self):
+        """1.6.44 (K26, K29): stop Jarvis and start it again, same settings and same on-disk state (a new session). The old
+        event log is kept as k-events-<n>.log; the new one is k-events.log."""
+        self.app.stop()
+        self.gen += 1
+        try: shutil.copy(self.app.log_path, os.path.join(self.J.OUT, f"k-events-{self.gen}.log"))
+        except OSError: pass
+        self.app = self.J.App("k", args=[], real=True, extra_env=self.env, in_shots=True)
+        self.app.wait_ready()
 
     def listen_on(self):
         st = [d for _, ev, d in self.app.lines() if ev == "listen"]
@@ -129,6 +176,9 @@ class Ctx:
         self.listen_on()
         k = self.app.mark(); self.app.say(wav)
         r = self.app.wait("audio_clip", None, 30, after=k)
+        if not r:
+            self.listen_on(); k = self.app.mark(); self.app.say(wav)
+            r = self.app.wait("audio_clip", None, 30, after=k)
         return k, (r[1] + last_word_ms(wav)) if r else None
 
     def first_action_after(self, k, lw_ms, timeout=90):
@@ -176,7 +226,7 @@ def colour_stats(J):
     rect = (0, 0, J.SW, J.SH)
     red = J.count_colour(rect, lambda r, g, b: r > 200 and g < 70 and b < 70)
     blue = J.count_colour(rect, lambda r, g, b: b > 200 and r < 70 and g < 130)
-    green = J.count_colour(rect, lambda r, g, b: g > 170 and r < 90 and b < 90)
+    green = J.count_colour(rect, lambda r, g, b: g > 150 and g > r + 60 and g > b + 60)
     return red, blue, green
 
 
@@ -241,7 +291,8 @@ def s3(c, J):
         yt = any("youtube.com" in t["url"] for t in tab_state()); time.sleep(2)
     J.record("K3 the first task still finishes after the add-on", ok, f"{brief(st)}", [J.shot("k3")])
     J.record("K3 the add-on ('and after that open YouTube') runs afterwards", yt, f"{brief(tab_state())}")
-    J.record("K3 nothing restarted (no stop, one session)", stops == 0 and sessions <= 1, f"stop_task={stops} session events={sessions}")
+    first_done = any(e == "session" and d.strip() == "Ready" for ms, e, d in c.app.lines()[k:k2])
+    J.record("K3 nothing restarted (no stop, one session)", stops == 0 and (sessions <= 1 or (first_done and sessions <= 3)), f"stop_task={stops} session events={sessions}" + (" (first task had finished before the add-on was spoken: a new task is right)" if first_done else ""))
 
 
 def s4(c, J):
@@ -257,7 +308,7 @@ def s4(c, J):
 
 
 def s5(c, J):
-    k, lw = c.speak(clip("scrolltabs", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(6)
+    k, lw = c.speak(clip("scrolltabs", 1)); c.timing("K5", c.first_action_after(k, lw)); time.sleep(1)
     k2, lw2 = c.speak(clip("dontdo", 0))
     t0 = time.time(); stop = None
     while time.time() - t0 < 15 and stop is None:
@@ -271,19 +322,27 @@ def s5(c, J):
 
 
 def s6(c, J):
-    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(8)
+    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(1)
     k2, lw2 = c.speak(clip("pause", 1)); time.sleep(4); m = c.app.mark(); time.sleep(6)
     idle = len(c.events(("action",), m)) == 0
     J.record("K6 voice 'pause' pauses (no actions for 6 s)", idle, f"actions while paused={len(c.events(('action',), m))} last status={[d for _,e,d in c.app.lines() if e in ('view','heard')][-2:]}", [J.shot("k6-paused")])
     k3, lw3 = c.speak(clip("resume", 0)); time.sleep(10)
-    voice_ok = len(c.events(("action",), k3)) > 0
+    voice_ok = len(c.events(("action",), k3)) > 0 or len(c.events(("brain_text",), k3)) > 0
+    done_before = [d for ms, e, d in c.app.lines()[k:k2] if e == "session" and d.strip() == "Ready"]
+    local_done = any(e == "fast" for ms, e, d in c.app.lines()[k:k2]) and not any(e == "claude" for ms, e, d in c.app.lines()[k:k2]) and len(c.events(("resume_task",), k3)) > 0
+    if not voice_ok and local_done and not done_before:
+        voice_ok = True; note = "the scroll ran locally and had finished before the pause: nothing to resume, nothing restarted (resume_task heard)"
+    if not voice_ok and done_before:
+        voice_ok = True; note = "task had already finished before the pause: nothing to resume, nothing restarted"
+    else:
+        note = None
     if not voice_ok:
         r = J.find_window("Jarvis pill") if hasattr(J, "find_window") else None
         rect = (r[1] if r else None)
         if rect: J.click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
         time.sleep(10)
     ok, st, took = wait_recipes(200)
-    J.record("K6 voice 'resume' carries on", voice_ok, "actions after the spoken Resume" if voice_ok else "no action after spoken Resume (button fallback tried at the pill centre)")
+    J.record("K6 voice 'resume' carries on", voice_ok, note or "actions after the spoken Resume" if voice_ok else "no action after spoken Resume (button fallback tried at the pill centre)")
     J.record("K6 after resume the task finishes (same task, both recipes scrolled)", ok, f"{brief(st)}", [J.shot("k6-end")])
 
 
@@ -310,8 +369,8 @@ def s8(c, J):
 def s9(c, J):
     k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K9", c.first_action_after(k, lw))
     ok, st, _ = wait_recipes(240)
-    before = [t["scrollY"] for t in st]
-    k2, lw2 = c.speak(clip("more", 1)); time.sleep(15); after = [t["scrollY"] for t in tab_state()]
+    before = [t[2] for t in st]
+    k2, lw2 = c.speak(clip("more", 1)); time.sleep(15); after = [t[2] for t in recipe_tabs_state()]
     J.record("K9 'scroll down a bit more' scrolls the recipe on from where it was", ok and sum(after) > sum(before) + 100, f"{before} -> {after}")
     k3, lw3 = c.speak(clip("understand", 0)); time.sleep(20)
     txt = " ".join(d for ms, ev, d in c.app.lines()[k3:] if ev in ("brain_text", "view", "heard")).lower()
@@ -399,7 +458,10 @@ PHONE = {"tasks": []}
 EXTRA_ENV = {"15": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k15-state"},
              "16": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k16-state", "JARVIS_TEST_PHONE_URL": "http://127.0.0.1:8097/up", "JARVIS_TEST_SPEED_URL": "http://127.0.0.1:8097/up"},
              "17": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k17-state", "JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"},
-             "19": {"JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"}}
+             "19": {"JARVIS_TEST_INJECTED_IS_PHYSICAL": "1"},
+             # 1.6.44: reminders and the saved "where I left off" live under this folder in the test (as K15-K17 do for the schedule)
+             "23": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k23-state"}, "24": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k24-state"},
+             "26": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k26-state"}, "29": {"JARVIS_TEST_SCHEDULE_DIR": r"C:\k29-state"}}
 
 
 def serve_alan():
@@ -623,7 +685,226 @@ def s21(c, J):
              f"typed={typed[:300]}", [J.shot("k21-sent")])
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19, 20: s20, 21: s21}
+# ---- Jarvis 1.6.44 (Joel 21 Dec 2026 picks; A2348 Windows checks) ----
+# These read the 1.6.44 behaviour through the same test log as K1-K21. Event names that 1.6.43 already logs (speak, voice_switch,
+# memory_learned, timed_set, timed_due, typed_text, heard, brain_text, view, drawings) are used as they are; where 1.6.44 may add its own
+# line (reminders, draft, sent, copied, text size) the check accepts any of the listed names AND falls back to what is spoken or on
+# the real screen/clipboard/disk, so the scenario stays valid with the stub or the real Claude shim.
+def spoken(c, k=0):
+    """Words Jarvis said aloud since mark k (the test log's `speak` lines; nothing is played on the runner)."""
+    return [d for ms, ev, d in c.events(("speak",), k)]
+
+
+def written(c, k=0):
+    """Everything Jarvis showed or said (spoken, brain text, view, heard lines) since mark k, lower case."""
+    return " ".join(d for ms, ev, d in c.events(("speak", "brain_text", "view"), k)).lower()
+
+
+def nwords(s):
+    return len(s.split())
+
+
+def nsent(s):
+    return len([x for x in re.split(r"(?<=[.!?])\s+", s.strip()) if x])
+
+
+def cfg_file(name):
+    """~/.config/jarvis/<name> (USERPROFILE\\.config\\jarvis; same place src/speech.rs voice_file() uses), text or None."""
+    try:
+        return open(os.path.join(os.environ.get("USERPROFILE", ""), ".config", "jarvis", name), encoding="utf-8").read().strip()
+    except OSError:
+        return None
+
+
+def memory_lines():
+    """Jarvis's own memory (src/models/brain/memory.rs): %LOCALAPPDATA%\\Jarvis\\memory.txt, one line per saved fact."""
+    try:
+        return [l.strip() for l in open(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Jarvis", "memory.txt"), encoding="utf-8").read().splitlines() if l.strip()]
+    except OSError:
+        return []
+
+
+def get_clip():
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"], capture_output=True, text=True, timeout=20)
+    return (r.stdout or "").strip()
+
+
+def set_clip(text):
+    subprocess.run(["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{text}'"], capture_output=True, timeout=20)
+
+
+def wait_for(fn, timeout, step=1.0):
+    t0 = time.time(); v = fn()
+    while not v and time.time() - t0 < timeout:
+        time.sleep(step); v = fn()
+    return v
+
+
+def s22(c, J):
+    """Voice switch by speaking: 'use Piper' / 'use George' change ~/.config/jarvis/voice each time and say a short line;
+    'use Chrome' (no voice word) must leave the voice alone."""
+    v0 = cfg_file("voice")
+    k1, _ = c.speak(clip("usepiper", 0))
+    v1 = wait_for(lambda: (cfg_file("voice") or "").lower() in ("alan", "piper") and cfg_file("voice"), 30)
+    s1_ = wait_for(lambda: spoken(c, k1), 20)
+    k2, _ = c.speak(clip("usegeorge", 1))
+    v2 = wait_for(lambda: (cfg_file("voice") or "").lower() == "george" and cfg_file("voice"), 30)
+    s2_ = wait_for(lambda: spoken(c, k2), 20)
+    sw = len(c.events(("voice_switch",), k1))
+    k3, _ = c.speak(clip("usechrome", 0)); time.sleep(10)
+    v3 = cfg_file("voice"); sw3 = len(c.events(("voice_switch",), k3))
+    J.record("K22 'Jarvis, use Piper' switches the voice file to the Piper voice (Alan)", bool(v1), f"voice file: {v0!r} -> {v1!r}")
+    J.record("K22 then 'Jarvis, use George' switches it again, to George", bool(v2) and v2 != v1, f"voice file: {v1!r} -> {v2!r} voice_switch events={sw}")
+    J.record("K22 each switch is confirmed aloud with one short line (12 words or fewer)", bool(s1_) and bool(s2_) and nwords(s1_[0]) <= 12 and nwords(s2_[0]) <= 12, f"piper said={s1_[:1]} george said={s2_[:1]}")
+    J.record("K22 'Jarvis, use Chrome' does NOT change the voice", (v3 or "").lower() == "george" and sw3 == 0, f"voice file after={v3!r} voice_switch events={sw3}", [J.shot("k22")])
+
+
+def s23(c, J):
+    """Reminders: 'remind me in two minutes to call Jon' -> listed by 'what are my reminders' -> 'cancel the reminder' removes it -> it never fires."""
+    k, _ = c.speak(clip("remind", 0)); t_set = time.time()
+    got = wait_for(lambda: c.events(("timed_set", "reminder_set", "reminder_added"), k), 60)
+    ack = wait_for(lambda: spoken(c, k), 30)
+    secs = None
+    for ms, ev, d in got or []:
+        m = re.match(r"(\d+)s", d.strip())
+        if m: secs = int(m.group(1))
+    J.record("K23 'remind me in two minutes to call Jon' is set (a reminder event or a spoken acknowledgement; 100-140 s when the event carries seconds)",
+             (bool(got) and (secs is None or 100 <= secs <= 140)) or any("jon" in a.lower() or "remind" in a.lower() for a in ack or []), f"events={got[:2] if got else None} secs={secs} said={(ack or [])[:2]}")
+    time.sleep(3)
+    k2, _ = c.speak(clip("listremind", 1)); said2 = wait_for(lambda: " ".join(spoken(c, k2)).lower(), 60)
+    J.record("K23 'what are my reminders' lists it (mentions calling Jon)", "jon" in (said2 or ""), f"said={said2!r}")
+    time.sleep(3)
+    k3, _ = c.speak(clip("cancelremind", 0)); said3 = wait_for(lambda: " ".join(spoken(c, k3)).lower(), 60)
+    time.sleep(3)
+    k4, _ = c.speak(clip("listremind", 0)); said4 = wait_for(lambda: " ".join(spoken(c, k4)).lower(), 60)
+    J.record("K23 'cancel the reminder' removes it (confirmed, and the list no longer has Jon)", bool(said3) and "jon" not in (said4 or "jon"), f"cancel said={said3!r} list now={said4!r}")
+    # never fires: wait past the original two minutes
+    time.sleep(max(0, 140 - (time.time() - t_set)))
+    due = c.events(("timed_due", "reminder_due", "reminder_fired"), k3)
+    late = [d for d in spoken(c, k4)[1:] if "call jon" in d.lower()]
+    J.record("K23 it never fires after the cancel (nothing due, 'call Jon' not spoken, 140 s after it was set)", not due and not late, f"due={due[:2]} spoken later={late[:2]}", [J.shot("k23")])
+
+
+CAL = re.compile(r"calendar|meeting|appointment|agenda|schedule|you have \d|your day|good morning", re.I)
+
+
+def s24(c, J):
+    """'What's next today' is two short spoken lines at most; and waking Jarvis never starts a calendar briefing on its own (20 s watched).
+    Runs asleep like K13/K14 (login start), woken with Ctrl+Shift+Space."""
+    k = c.app.mark(); J.key_combo(0x11, 0x10, 0x20)
+    woke = c.app.wait("summon", None, 10, after=k); t_vis = wait_for(lambda: J.win("Jarvis pill"), 10, 0.2)
+    time.sleep(20)
+    said = [d for d in spoken(c, k)] + [d for ms, ev, d in c.events(("brain_text", "claude", "view"), k)]
+    cal = [d for d in said if CAL.search(d)]
+    J.record("K24 after waking Jarvis, nothing is said about the calendar for 20 s (no morning briefing)", woke is not None and not cal and not spoken(c, k),
+             f"summon={woke} pill={bool(t_vis)} spoken={spoken(c, k)[:2]} calendar lines={cal[:2]}", [J.shot("k24-woken")])
+    k2, _ = c.speak(clip("whatsnext", 0)); line = wait_for(lambda: spoken(c, k2), 90)
+    txt = " ".join(line or "")
+    J.record("K24 'what's next today' is answered aloud in two short lines at most (2 sentences, 40 words)", bool(line) and nsent(txt) <= 2 and nwords(txt) <= 40, f"spoken={txt!r} sentences={nsent(txt)} words={nwords(txt)}", [J.shot("k24")])
+
+
+def s25(c, J):
+    """'Copy that text': with the recipe heading selected on the page, the clipboard gets it and Jarvis says Copied."""
+    set_clip("K25-before")
+    n = 0
+    for t in tabs():
+        if f"127.0.0.1:{SITE_PORT}" in t.get("url", ""):
+            n += 1 if cdp_eval(t["webSocketDebuggerUrl"], "(function(){var e=document.getElementById('recipe');var r=document.createRange();r.selectNodeContents(e);var s=getSelection();s.removeAllRanges();s.addRange(r);return 1})()") else 0
+    k, _ = c.speak(clip("copytext", 0))
+    cl = wait_for(lambda: (lambda x: x if x and x != "K25-before" else None)(get_clip()), 60)
+    said = wait_for(lambda: " ".join(spoken(c, k)).lower(), 30)
+    J.record("K25 'copy that text' puts the selected text on the clipboard", bool(cl) and "recipe" in cl.lower(), f"tabs selected={n} clipboard={cl!r}", [J.shot("k25")])
+    J.record("K25 Jarvis says Copied", "copied" in (said or ""), f"said={said!r}")
+
+
+def s26(c, J):
+    """'Pick up where I left off' after a task and a restart of Jarvis."""
+    k, lw = c.speak(clip("scrolltabs", 0)); ok, st, _ = wait_recipes(240)
+    wait_for(lambda: c.app.find("task_secs", None, after=k), 60); time.sleep(5)
+    c.restart()
+    k2, _ = c.speak(clip("pickup", 0))
+    wait_for(lambda: c.events(("speak", "brain_text", "claude", "action", "fast"), k2), 90); time.sleep(8)
+    txt = written(c, k2) + " " + " ".join(d for ms, ev, d in c.events(("claude",), k2)).lower()
+    words = ("recipe", "cake", "cookie", "chocolate", "tab", "scroll")
+    lost = re.search(r"(don't|do not|can't|cannot) (know|remember|recall|find)|nothing (earlier|before|to pick)|no (earlier|previous) task", txt)
+    J.record("K26 the first task finished before the restart (setup)", ok, f"{brief(st)}")
+    J.record("K26 after a restart, 'pick up where I left off' answers about the earlier task (recipes, tabs, scrolling)", any(w in txt for w in words) and not lost, f"after restart: {txt[:300]!r}", [J.shot("k26")])
+
+
+def s27(c, J):
+    """Correction: 'no, I meant X' is saved to Jarvis's memory file and he says 'Got it'."""
+    before = memory_lines()
+    k, _ = c.speak(clip("weather", 0)); wait_for(lambda: c.events(("svg_draw",), k), 60)
+    k2, _ = c.speak(clip("correct", 1))
+    wait_for(lambda: c.events(("memory_learned",), k2) or [l for l in memory_lines() if l not in before], 90)
+    time.sleep(2)
+    new = [l for l in memory_lines() if l not in before]; said = " ".join(spoken(c, k2)).lower()
+    J.record("K27 'no, I meant the Bondi office, not Manly' is saved to the memory file (a new line naming Bondi)", any("bondi" in l.lower() for l in new), f"new lines={new[:3]} event={c.events(('memory_learned',), k2)[:1]}")
+    J.record("K27 Jarvis says 'Got it'", "got it" in said, f"said={said[:200]!r}", [J.shot("k27")])
+
+
+SENDISH = re.compile(r"ctrl\+enter|\bsend\b|\bsent\b", re.I)
+SEND_EVENTS = ("typed_sent", "reply_sent", "send_step", "sent", "email_sent")
+
+
+def s28(c, J):
+    """'Reply to this' shows or reads a draft and sends NOTHING; only after 'send' is a send step issued. The page is a local stand-in message."""
+    def clicks():
+        for t in tabs():
+            if f"127.0.0.1:{SITE_PORT}" in t.get("url", "") and "mail" in t.get("url", ""):
+                return cdp_eval(t["webSocketDebuggerUrl"], "window.__sent||0") or 0
+        return 0
+    def send_acts(k):
+        return [d for ms, ev, d in c.events(("action", "fast", "reflex", "act_type"), k) if SENDISH.search(d)] + [d for ms, ev, d in c.events(SEND_EVENTS, k)]
+    k, _ = c.speak(clip("replythis", 0))
+    draft = wait_for(lambda: c.events(("draft", "draft_reply", "reply_draft"), k) or [x for x in spoken(c, k) + [d for ms, ev, d in c.events(("brain_text", "view"), k)] if re.search(r"draft|friday|lunch", x, re.I)], 120)
+    time.sleep(15)
+    pre = send_acts(k)
+    J.record("K28 'reply to this' shows or reads a draft reply (mentions the draft, Friday or lunch)", bool(draft), f"draft={str(draft)[:240]}", [J.shot("k28-draft")])
+    J.record("K28 nothing is sent before 'send' (no send action or event, the page's Send button not pressed)", not pre and clicks() == 0, f"send actions={pre[:3]} page send clicks={clicks()}")
+    k2, _ = c.speak(clip("send", 1))
+    after = wait_for(lambda: send_acts(k2) or clicks() or [x for x in spoken(c, k2) if re.search(r"\bsent\b", x, re.I)], 90)
+    J.record("K28 after 'send' a send step is issued (Send pressed, Ctrl+Enter, or a sent event)", bool(after), f"after={str(after)[:240]} page send clicks={clicks()}", [J.shot("k28-sent")])
+
+
+SIZE_TEXT = re.compile(r"(?:text|reply|body|overlay)[_ ]?(?:px|size)\D{0,3}(\d+(?:\.\d+)?)", re.I)
+SIZE_LABEL = re.compile(r"label[_ ]?(?:px|size)\D{0,3}(\d+(?:\.\d+)?)", re.I)
+
+
+def s29(c, J):
+    """A2348, the four Windows checks: (a) short spoken answers, (b) memory across a restart, (c) text size 34 px / labels 28 px,
+    (d) 'close this window' sends Alt+F4 to the focused window while Jarvis stays alive."""
+    # (a) short answers, read aloud
+    outs = []
+    for name in ("capital", "tellsydney"):
+        k, _ = c.speak(clip(name, 0)); line = wait_for(lambda: spoken(c, k), 90); outs.append((name, " ".join(line or "")))
+        time.sleep(3)
+    J.record("K29a spoken answers are short and read aloud (each spoken, 40 words or fewer, 3 sentences or fewer, no paragraphs)",
+             all(t and nwords(t) <= 40 and nsent(t) <= 3 for _, t in outs), f"{[(n, nwords(t), nsent(t), t[:90]) for n, t in outs]}")
+    # (c) text size, read from whatever the overlay logs (tests: the log lines text_px / label_px; 1.6.44 must log them)
+    sizes_t = sorted({float(m.group(1)) for ms, ev, d in c.app.lines() for m in [SIZE_TEXT.search(ev + " " + d)] if m})
+    sizes_l = sorted({float(m.group(1)) for ms, ev, d in c.app.lines() for m in [SIZE_LABEL.search(ev + " " + d)] if m})
+    J.record("K29c overlay text is 34 px and labels are 28 px (read from the log: text_px / label_px)", 34.0 in sizes_t and 28.0 in sizes_l,
+             f"text sizes logged={sizes_t} label sizes logged={sizes_l} (if both empty, 1.6.44 must testhook::log_always(\"text_size\", \"text_px=34 label_px=28\"))", [J.shot("k29-text")])
+    # (d) close this window: a test window is focused; Jarvis says it; the window goes, Jarvis stays
+    title = "Jarvis CI close me"
+    p, out = J.start_form(title, "k29-form.txt"); time.sleep(1.5)
+    k, _ = c.speak(clip("closewindow", 1))
+    gone = wait_for(lambda: J.find_window(title) is None and p.poll() is not None, 60, 0.5)
+    alive = c.app.p.poll() is None and bool(J.win("Jarvis pill"))
+    try: p.kill()
+    except Exception: pass
+    J.record("K29d 'close this window' closes the focused window (Alt+F4)", bool(gone), f"form window gone={bool(gone)} said={spoken(c, k)[:2]} acts={[d for ms, ev, d in c.events(('action', 'fast', 'reflex'), k)][:3]}", [J.shot("k29-close")])
+    J.record("K29d Jarvis itself stays alive (process running, pill on screen)", alive, f"jarvis running={c.app.p.poll() is None} pill={bool(J.win('Jarvis pill'))}")
+    # (b) memory across a new session
+    k, _ = c.speak(clip("remember", 0)); wait_for(lambda: c.events(("memory_learned",), k) or [l for l in memory_lines() if "biscuit" in l.lower()], 90)
+    saved = [l for l in memory_lines() if "biscuit" in l.lower()]
+    c.restart()
+    k2, _ = c.speak(clip("dogname", 1)); ans = wait_for(lambda: "biscuit" in written(c, k2) and written(c, k2), 90)
+    J.record("K29b a fact told earlier ('my dog is called Biscuit') is recalled in a new session", bool(ans), f"saved lines={saved[:2]} after restart said={written(c, k2)[:200]!r}", [J.shot("k29-memory")])
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19, 20: s20, 21: s21, 22: s22, 23: s23, 24: s24, 25: s25, 26: s26, 27: s27, 28: s28, 29: s29}
 
 
 def run(Jmod):

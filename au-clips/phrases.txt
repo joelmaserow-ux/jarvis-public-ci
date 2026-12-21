@@ -22,3 +22,20 @@ k_dicta|Open Notepad and write a message to Alan saying the test went well.
 k_dictb|The tabs were a mess, um, it closed the wrong one.
 k_dictc|The next test is at three, actually no, the next test is at four.
 k_sendthat|Send that.
+k_usepiper|Jarvis, use Piper.
+k_usegeorge|Jarvis, use George.
+k_usechrome|Jarvis, use Chrome.
+k_remind|Jarvis, remind me in two minutes to call Jon.
+k_listremind|Jarvis, what are my reminders?
+k_cancelremind|Jarvis, cancel the reminder.
+k_whatsnext|Jarvis, what's next today?
+k_copytext|Jarvis, copy that text.
+k_pickup|Jarvis, pick up where I left off.
+k_correct|No, I meant the Bondi office, not Manly.
+k_replythis|Jarvis, reply to this.
+k_send|Jarvis, send.
+k_capital|Jarvis, what is the capital of France?
+k_tellsydney|Jarvis, tell me about Sydney.
+k_remember|Jarvis, remember that my dog is called Biscuit.
+k_dogname|Jarvis, what is my dog called?
+k_closewindow|Jarvis, close this window.
