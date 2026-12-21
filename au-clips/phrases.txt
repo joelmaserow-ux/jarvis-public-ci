@@ -15,3 +15,10 @@ k_tuesday|Now show what it's like on Tuesday.
 k_bondi|Show the weather in Bondi at 7 am tomorrow.
 k_msgalan|Open Discord and message Alan.
 k_msgbody|Hey Alan, open the settings page and tell me if the drawings doubled up again.
+dictb|The tabs were a mess, um, it closed the wrong one.
+ictc|The next test is at three, actually no, the next test is at four.
+sendthat|Send that.
+k_dicta|Open Notepad and write a message to Alan saying the test went well.
+k_dictb|The tabs were a mess, um, it closed the wrong one.
+k_dictc|The next test is at three, actually no, the next test is at four.
+k_sendthat|Send that.

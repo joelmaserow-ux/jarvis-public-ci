@@ -584,7 +584,9 @@ def s20(c, J):
              f"changes={[(e, d[:120]) for ms, e, d in ch3]} svg objects={n3} said={said3[:200]} screen={last3}", [J.shot("k20-bondi")])
     # The message: 'open Discord and message Alan', then the words of the message. They must never be acted on.
     k4, lw4 = c.speak(clip("msgalan", 1)); time.sleep(4)
-    k5, lw5 = c.speak(clip("msgbody", 0)); time.sleep(60)
+    k5, lw5 = c.speak(clip("msgbody", 0)); time.sleep(4)
+    # 1.6.30 (FOUNDER-RULE Joel 21 Dec 2026: "the phrase should be 'send that.'"): the message goes only at "send that".
+    c.speak(clip("sendthat", 0)); time.sleep(60)
     acts = [d for ms, ev, d in c.events(("action", "fast", "reflex"), k5)]
     obeyed = [d for d in acts if any(w in d.lower() for w in ("settings", "win+i", "ms-settings", "ctrl+,"))]
     typed = [d for d in acts if "Text" in d and any(w in d.lower() for w in ("alan", "drawing", "settings", "doubled"))]
@@ -594,7 +596,33 @@ def s20(c, J):
              f"typed={typed} spoke={spoke[-3:]}")
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19, 20: s20}
+def s21(c, J):
+    """1.6.30 (Joel 21 Dec 2026 7:05pm laptop test): 'message Alan in Discord saying ...' was sent at his first pause while he
+    was still talking, and his last part became 'Not a task, ignored'. A dictated message is taken down across pauses;
+    a pause never sends it; only "send that" does, once, with every sentence, cleaned like Wispr Flow (a self-correction
+    keeps only the corrected version)."""
+    k1, _ = c.speak(clip("dicta", 0)); time.sleep(3)
+    c.speak(clip("dictb", 0))
+    time.sleep(12)  # a long quiet spell: nothing may be sent
+    early = [d for ms, ev, d in c.events(("claude",), k1)]
+    typed_early = [d for ms, ev, d in c.events(("action",), k1) if "Text" in d or "Enter" in d]
+    J.record("K21 a dictated message is not sent at a pause or after 12 s of silence (no Claude turn, nothing typed)", not early and not typed_early,
+             f"claude={early[:2]} typed={typed_early[:3]}", [J.shot("k21-held")])
+    k3, _ = c.speak(clip("dictc", 0)); time.sleep(2)
+    k4, _ = c.speak(clip("sendthat", 1)); t0 = time.time(); sent = []
+    while time.time() - t0 < 90 and not sent:
+        time.sleep(2); sent = c.events(("claude",), k4)
+    time.sleep(40)
+    turns = c.events(("claude",), k1)
+    whole = " ".join(d for ms, ev, d in turns).lower()
+    J.record("K21 'send that' sends it once, with every sentence (first, second and third)", len(turns) == 1 and all(w in whole for w in ("went well", "tabs", "four")) and "send that" not in whole.split("dictated message")[0],
+             f"turns={len(turns)} sent={whole[:400]}")
+    typed = " ".join(d for ms, ev, d in c.events(("action",), k4) if "Text" in d).lower()
+    J.record("K21 the message keeps only the corrected time (four, not three)", ("four" in typed or "4" in typed) and "three" not in typed and " 3 " not in typed,
+             f"typed={typed[:300]}", [J.shot("k21-sent")])
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19, 20: s20, 21: s21}
 
 
 def run(Jmod):
