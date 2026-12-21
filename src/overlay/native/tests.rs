@@ -459,7 +459,8 @@ fn voice_pill_is_compact_and_a_tap_or_the_hotkey_toggles_listening() {
     hud.windows.inputs = vec![click(hud.layout.as_ref().unwrap().editor), UiInput::Hotkey];
     hud.poll().unwrap();
     assert_eq!(next(&mut events), Some(OverlayEvent::ToggleListen));
-    assert_eq!(next(&mut events), Some(OverlayEvent::ToggleListen));
+    // 1.6.29: the shortcut shows or hides Jarvis (the voice app decides which); a tap still toggles listening.
+    assert_eq!(next(&mut events), Some(OverlayEvent::ShortcutKey));
     assert_eq!(next(&mut events), None, "a tap never starts a typing box");
     assert!(!hud.editing);
 }
@@ -475,10 +476,10 @@ fn right_click_menu_opens_clear_of_the_pill_and_its_items_work() {
     assert!(!menu::intersects(menu, pill), "{menu:?} overlaps {pill:?}");
     assert!(menu.x >= SCREEN.x && menu.x + menu.width as i32 <= SCREEN.x + SCREEN.width as i32);
     assert!(menu.y >= pill.y + pill.height as i32);
-    // Quit is the third row.
-    hud.windows.inputs = vec![UiInput::MenuClick(20, (menu::MENU_PAD + 2 * menu::ITEM_HEIGHT + 4) as i32)];
+    // Hide is the fifth row (Follow me and Send last test sit above it). 1.6.23: it hides (asleep), never quits.
+    hud.windows.inputs = vec![UiInput::MenuClick(20, (menu::MENU_PAD + 4 * menu::ITEM_HEIGHT + 4) as i32)];
     hud.poll().unwrap();
-    assert_eq!(next(&mut events), Some(OverlayEvent::Quit));
+    assert_eq!(next(&mut events), Some(OverlayEvent::DismissKey));
     assert!(hud.windows.menu.is_none(), "choosing an item closes the menu");
 }
 
@@ -759,7 +760,7 @@ fn reply_text_is_a_drawing_not_pill_text_and_can_be_restyled_and_dismissed() {
     };
     assert_eq!(red_pixels(&hud), 0);
     hud.request(Command::Style(StyleChange { color: Some([235, 40, 40]), size: Some(SizeChange::Bigger) })).unwrap();
-    assert_eq!(hud.style.size, 28);
+    assert_eq!(hud.style.size, (drawing::DEFAULT_SIZE * 5).div_ceil(4));
     assert!(hud.items[0].bbox.width > r.width, "bigger makes the text box wider");
     // fonts may be missing on a bare box; when text rendered at all it is now red
     let ink = hud.windows.layer.as_ref().unwrap().pixels().iter().filter(|p| p.alpha() > 200 && p.red() > 150 && p.blue() > 150 && p.green() > 150).count();
@@ -800,4 +801,103 @@ fn a_shortcut_press_before_anyone_listens_is_kept_for_the_first_stream() {
     // a second stream does not get the early press again
     let mut second = events.stream();
     assert!(second.next().now_or_never().is_none());
+}
+
+#[test]
+fn follow_me_toggle_is_on_the_settings_panel_and_the_pill_menu() {
+    let (mut hud, _events) = voice_hud();
+    hud.present(scene(PillState::Ready)).unwrap();
+    let pill = hud.windows.pill_bounds.unwrap();
+    // The settings panel has On and Off controls, On first.
+    let on = menu::settings_controls().into_iter().find(|(h, _)| *h == menu::SettingsHit::FollowMe(true)).unwrap().1;
+    let off = menu::settings_controls().into_iter().find(|(h, _)| *h == menu::SettingsHit::FollowMe(false)).unwrap().1;
+    hud.windows.inputs = vec![UiInput::RightClick(pill.x + 5, pill.y + 5)];
+    hud.poll().unwrap();
+    hud.windows.inputs = vec![UiInput::MenuClick(20, (menu::MENU_PAD + menu::ITEM_HEIGHT + 4) as i32)];
+    hud.poll().unwrap();
+    assert!(hud.windows.settings.is_some());
+    hud.windows.inputs = vec![UiInput::SettingsClick(off.x + 3, off.y + 3)];
+    hud.poll().unwrap();
+    assert_eq!(hud.cfg.follow_me, Some(false));
+    hud.windows.inputs = vec![UiInput::SettingsClick(on.x + 3, on.y + 3)];
+    hud.poll().unwrap();
+    assert_eq!(hud.cfg.follow_me, Some(true));
+    // The pill menu row (third) also flips it. With no settings file the saved value cannot be read back,
+    // so only the in-memory choice is checked here.
+    assert_eq!(menu::ITEMS[2].0, MenuItem::FollowMe);
+}
+
+/// 1.6.0: an SVG go-kart is really drawn, in its own colours, and an edit by name moves, recolours and turns only it.
+#[test]
+fn svgart_kart_is_drawn_and_edits_change_only_it() {
+    use super::svgart::{self, SvgEdit};
+    let screen = Rect { x: 0, y: 0, width: 800, height: 450 };
+    let svg = r##"<svg viewBox="0 0 1600 900"><g id="kart"><rect x="200" y="400" width="400" height="120" rx="30" fill="#e02020" stroke="#111" stroke-width="4"/></g><g id="sun"><circle cx="1400" cy="150" r="80" fill="#ffd700"/></g></svg>"##;
+    let shapes = crate::models::brain::svg_draw_for_tests(svg);
+    assert_eq!(shapes.len(), 2);
+    let mut scene = Scene { revision: 1, bounds: screen, shapes, pill: PillState::Ready };
+    let mut renderer = Renderer::new();
+    let draw = |r: &mut Renderer, s: &Scene| {
+        let items = drawing::layout(&s.shapes, s.bounds, screen, Rect { x: 0, y: 0, width: 1, height: 1 }, None, drawing::Style::default());
+        r.drawings(s, &items, screen, drawing::Style::default(), &vec![0.0; s.shapes.len()]).unwrap()
+    };
+    let img = draw(&mut renderer, &scene);
+    let kart = img.pixel(200, 230).unwrap(); // centre of the kart body (400,460 in viewBox / 2)
+    assert!(kart.alpha() > 200 && kart.red() > 150 && kart.green() < 80, "kart drawn red: {kart:?}");
+    let sun = img.pixel(700, 75).unwrap();
+    assert!(sun.red() > 200 && sun.green() > 150, "sun drawn gold");
+    assert_eq!(img.pixel(400, 400).unwrap().alpha(), 0, "the rest of the screen stays clear");
+    let t0 = std::time::Instant::now();
+    let edits = vec![SvgEdit { id: "kart".into(), tint: Some([40, 90, 255]), dx: Some(0.25), ..Default::default() }];
+    let missing = svgart::apply_edits(&mut scene.shapes, &edits, |s| if let OverlayShape::Svg(o) = s { Some(o.as_mut()) } else { None });
+    assert!(missing.is_empty());
+    let img = draw(&mut renderer, &scene);
+    assert_eq!(img.pixel(200, 230).unwrap().alpha(), 0, "the kart left its old place");
+    let moved = img.pixel(400, 230).unwrap();
+    assert!(moved.blue() > 150 && moved.red() < 120, "the kart is blue where it moved to: {moved:?}");
+    let sun = img.pixel(700, 75).unwrap();
+    assert!(sun.red() > 200 && sun.green() > 150, "the sun did not change");
+    assert!(t0.elapsed().as_millis() < 2000, "an edit repaints fast");
+    // Turned 90 degrees: the wide body becomes tall.
+    let edits = vec![SvgEdit { id: "kart".into(), rotate: Some(90.0), ..Default::default() }];
+    svgart::apply_edits(&mut scene.shapes, &edits, |s| if let OverlayShape::Svg(o) = s { Some(o.as_mut()) } else { None });
+    let img = draw(&mut renderer, &scene);
+    assert!(img.pixel(400, 160).unwrap().alpha() > 0 && img.pixel(330, 230).unwrap().alpha() == 0, "turned upright");
+}
+
+/// 1.6.0 K2 (Windows round 50565631467): a rocket whose colours come from gradients in a top-level <defs> drew nothing
+/// visible. Gradients referenced from a named group must resolve.
+#[test]
+fn svgart_gradient_from_top_level_defs_is_painted() {
+    let screen = Rect { x: 0, y: 0, width: 800, height: 450 };
+    let svg = r##"<svg viewBox="0 0 1600 900"><defs><linearGradient id="bodyG" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff6b6b"/><stop offset="0.5" stop-color="#e32222"/><stop offset="1" stop-color="#9e1111"/></linearGradient></defs><g id="rocket"><rect x="700" y="300" width="200" height="300" fill="url(#bodyG)"/></g></svg>"##;
+    let shapes = crate::models::brain::svg_draw_for_tests(svg);
+    let scene = Scene { revision: 1, bounds: screen, shapes, pill: PillState::Ready };
+    let mut renderer = Renderer::new();
+    let items = drawing::layout(&scene.shapes, scene.bounds, screen, Rect { x: 0, y: 0, width: 1, height: 1 }, None, drawing::Style::default());
+    let img = renderer.drawings(&scene, &items, screen, drawing::Style::default(), &[0.0]).unwrap();
+    let p = img.pixel(400, 225).unwrap();
+    assert!(p.alpha() > 200 && p.red() > 150, "gradient body painted: {p:?}");
+}
+
+/// 1.6.16 (Joel 20 Dec 2026): asleep, the pill stays hidden even when a scene is presented; waking shows it; the
+/// summon key emits Summon; Escape only dismisses while listening.
+#[test]
+fn asleep_hides_until_woken_and_summon_and_escape_keys_emit() {
+    let (mut hud, mut events) = voice_hud();
+    hud.request(Command::Sleep(true)).unwrap();
+    hud.present(scene(PillState::Ready)).unwrap();
+    assert!(!hud.windows.visible, "asleep: never shown by a present");
+    hud.request(Command::Sleep(false)).unwrap();
+    assert!(hud.windows.visible, "woken: shown");
+    hud.request(Command::Sleep(true)).unwrap();
+    assert!(!hud.windows.visible, "dismissed: hidden again");
+    hud.windows.inputs = vec![UiInput::Summon, UiInput::EscKey];
+    hud.poll().unwrap();
+    assert_eq!(next(&mut events), Some(OverlayEvent::Summon));
+    assert_eq!(next(&mut events), None, "Escape while not listening does nothing");
+    hud.request(Command::Voice(VoiceView { listening: true, ..VoiceView::default() })).unwrap();
+    hud.windows.inputs = vec![UiInput::EscKey];
+    hud.poll().unwrap();
+    assert_eq!(next(&mut events), Some(OverlayEvent::DismissKey));
 }
