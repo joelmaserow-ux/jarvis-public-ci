@@ -40,5 +40,8 @@ pub(super) fn valid(shape: &OverlayShape) -> bool {
             point(*at)
         }
         OverlayShape::Box { bounds } => bounds.width > 0 && bounds.height > 0,
+        OverlayShape::Art { parts } => crate::overlay::art::valid(parts),
+        OverlayShape::Svg(o) => o.valid(),
+        OverlayShape::Edit(e) => e.valid(),
     }
 }
