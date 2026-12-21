@@ -62,7 +62,10 @@ pub async fn run(desktop: &dyn DesktopBackend, fast: &Fast) -> Outcome {
                         result = Err(e.to_string());
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    // FIX-CLASS fast-keys-outrun-focus (1.6.8, K9 1.6.2/1.6.7): Ctrl+F's find bar and a tab switch
+                    // need time to take focus; typing 50 ms after Ctrl+F missed the find bar on one tab and the recipe
+                    // stayed unscrolled. OWNER: commands/exec.rs TEST: cargo test --lib settle_after_
+                    tokio::time::sleep(Duration::from_millis(settle_after(keys))).await;
                 }
                 result
             }
@@ -124,5 +127,25 @@ mod tests {
         assert_eq!(backend_key("plus"), "=");
         assert_eq!(backend_key("minus"), "-");
         assert_eq!(backend_key("ctrl"), "ctrl");
+    }
+}
+
+/// How long to wait after a key chord before the next action: focus-moving chords get time to land.
+pub(crate) fn settle_after(keys: &str) -> u64 {
+    match keys.to_ascii_lowercase().as_str() {
+        "ctrl+f" | "ctrl+l" | "ctrl+t" => 250,
+        "ctrl+tab" | "ctrl+shift+tab" | "ctrl+pageup" | "ctrl+pagedown" | "enter" => 200,
+        _ => 30,
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::settle_after;
+    #[test]
+    fn settle_after_find_and_tab_switch_wait_for_focus() {
+        assert!(settle_after("ctrl+f") >= 200);
+        assert!(settle_after("ctrl+shift+tab") >= 150);
+        assert_eq!(settle_after("ctrl+w"), 30);
     }
 }
