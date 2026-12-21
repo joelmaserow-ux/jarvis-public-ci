@@ -4,7 +4,15 @@
 mod anthropic;
 mod chat;
 mod cli;
+mod crop;
+mod memory;
 pub use cli::find_claude;
+
+/// 1.6.16 (Joel 20 Dec 2026: the shortcut should give Claude the time it needs to warm up): get a warm Claude Code
+/// process ready now (no-op when one is already warm). Called the moment Ctrl+Shift+Space wakes Jarvis.
+pub fn wake_claude() {
+    cli::wake();
+}
 pub(super) mod media;
 pub(super) mod tools;
 pub(super) mod transport;
@@ -33,4 +41,10 @@ pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Arc<dyn B
         return Ok(Arc::new(chat::Chat::cli(profile)?));
     }
     Ok(Arc::new(chat::Chat::new(profile, api_key)?))
+}
+
+/// 1.6.0 tests elsewhere draw through the real draw-tool parser.
+#[cfg(test)]
+pub fn svg_draw_for_tests(svg: &str) -> Vec<crate::overlay::OverlayShape> {
+    tools::svg_draw(&serde_json::json!({"svg": svg})).expect("draw parses")
 }

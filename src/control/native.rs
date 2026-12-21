@@ -19,8 +19,37 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
     })
 }
 
+/// Jarvis 1.5.1 item 10 (Joel 19 Dec 2026 "find any ways to speed this up"): `open_url` takes up to six links
+/// separated by spaces, so research across several pages (two recipes) opens every tab at once in one step,
+/// with one screenshot after, instead of one open, screenshot and Claude round trip per page.
+pub(super) fn urls(target: &str) -> Vec<&str> {
+    target.split_whitespace().take(MAX_URLS).collect()
+}
+
+const MAX_URLS: usize = 6;
+
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
-    let mut command = launcher(intent, target)?;
+    if intent == "open_url" && urls(target).len() > 1 {
+        let links = urls(target);
+        for link in &links {
+            check(intent, link)?;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(chrome) = chrome_path() {
+            // One Chrome launch with every link: Chrome opens each as a new tab, in parallel.
+            let mut command = Command::new(chrome);
+            command.args(chrome_profile_args()).args(&links);
+            return spawn_launcher(intent, command).await;
+        }
+        for link in links {
+            Box::pin(launch(intent, link)).await?;
+        }
+        return Ok(());
+    }
+    spawn_launcher(intent, launcher(intent, target)?).await
+}
+
+async fn spawn_launcher(intent: &str, mut command: Command) -> Result<(), ControlError> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -44,6 +73,16 @@ pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlErro
 }
 
 fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
+    check(intent, target)?;
+    #[cfg(target_os = "windows")]
+    {
+        build(intent, target)
+    }
+    #[cfg(not(target_os = "windows"))]
+    Err(DesktopError::Unavailable(format!("Unsupported intent: {intent}")).into())
+}
+
+fn check(intent: &str, target: &str) -> Result<(), ControlError> {
     if target.trim().is_empty() || target.starts_with('-') || target.contains(char::is_control) {
         return Err(ControlError::InvalidRequest("Invalid native target".into()));
     }
@@ -60,7 +99,11 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
             "Expected an application name".into(),
         ));
     }
-    #[cfg(target_os = "windows")]
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn build(intent: &str, target: &str) -> Result<Command, ControlError> {
     {
         let mut command;
         if intent == "focus_window" {
@@ -72,19 +115,38 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
             // Joel 18 Dec 2026: "go to Instagram" worked in Chrome, then Jarvis opened it again in Edge, his
             // Windows default. Links open in Chrome when it is installed, as a new tab of the Chrome he uses.
             command = Command::new(chrome);
-            command.arg(target);
+            command.args(chrome_profile_args()).arg(target);
         } else {
             command = Command::new("explorer.exe");
             if intent == "launch_app" {
-                command.arg(format!("shell:AppsFolder\\{target}"));
+                // Jarvis 1.5.32 (Joel 20 Dec 2026 11:29am: "open WhatsApp ... went to the website not the app"): a plain
+                // name ("WhatsApp") is looked up in the installed apps; explorer's shell:AppsFolder\<name> needs an
+                // AppID, so it failed silently and Claude fell back to the website. No installed app = a clear error.
+                let Some((_, open)) = crate::commands::launcher::resolve(target, false, true) else {
+                    return Err(ControlError::InvalidRequest(format!(
+                        "No installed app called '{target}'; use open_url for its website"
+                    )));
+                };
+                command.arg(open);
             } else {
                 command.arg(target);
             }
         }
         Ok(command)
     }
-    #[cfg(not(target_os = "windows"))]
-    Err(DesktopError::Unavailable(format!("Unsupported intent: {intent}")).into())
+}
+
+/// Jarvis 1.5.1: links open in the Chrome the person is using. Chrome started with its own profile folder
+/// (`--user-data-dir`, e.g. a second profile, or the Suite K test Chrome on C:\chrome-k) is a separate browser:
+/// a plain `chrome.exe <url>` opened a different, default-profile Chrome the person (and the test) never saw.
+/// `JARVIS_CHROME_USER_DATA_DIR` names that folder; unset = Chrome's default profile, as before.
+#[cfg(target_os = "windows")]
+fn chrome_profile_args() -> Vec<String> {
+    std::env::var("JARVIS_CHROME_USER_DATA_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty() && !dir.contains(char::is_control))
+        .map(|dir| vec![format!("--user-data-dir={dir}")])
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "windows")]
@@ -116,5 +178,19 @@ mod tests {
                 Err(ControlError::InvalidRequest(_))
             ));
         }
+    }
+
+    #[test]
+    fn several_links_open_in_one_step_and_each_is_checked() {
+        // 1.5.1 item 10: two recipes open as two tabs in one open_url.
+        let both = "https://www.google.com/search?q=chocolate+cake+recipe https://www.google.com/search?q=cookie+recipe";
+        assert_eq!(urls(both).len(), 2);
+        assert_eq!(urls(&"https://a.com ".repeat(9)).len(), 6);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // One bad link in the list refuses the whole step before anything opens.
+        assert!(matches!(
+            rt.block_on(launch("open_url", "https://a.com file:///etc/passwd")),
+            Err(ControlError::InvalidRequest(_))
+        ));
     }
 }
