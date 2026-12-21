@@ -769,19 +769,19 @@ def s23(c, J):
         m = re.match(r"(\d+)s", d.strip())
         if m: secs = int(m.group(1))
     J.record("K23 'remind me in two minutes to call Jon' is set (a reminder event or a spoken acknowledgement; 100-140 s when the event carries seconds)",
-             (bool(got) and (secs is None or 100 <= secs <= 140)) or any("jon" in a.lower() or "remind" in a.lower() for a in ack or []), f"events={got[:2] if got else None} secs={secs} said={(ack or [])[:2]}")
+             (bool(got) and (secs is None or 100 <= secs <= 140)) or any(re.search(r"\bjoh?n\b", a.lower()) or "remind" in a.lower() for a in ack or []), f"events={got[:2] if got else None} secs={secs} said={(ack or [])[:2]}")
     time.sleep(3)
     k2, _ = c.speak(clip("listremind", 1)); said2 = wait_for(lambda: " ".join(spoken(c, k2)).lower(), 60)
-    J.record("K23 'what are my reminders' lists it (mentions calling Jon)", "jon" in (said2 or ""), f"said={said2!r}")
+    J.record("K23 'what are my reminders' lists it (mentions calling Jon)", bool(re.search(r"\bjoh?n\b", (said2 or "").lower())), f"said={said2!r}")
     time.sleep(3)
     k3, _ = c.speak(clip("cancelremind", 0)); said3 = wait_for(lambda: " ".join(spoken(c, k3)).lower(), 60)
     time.sleep(3)
     k4, _ = c.speak(clip("listremind", 0)); said4 = wait_for(lambda: " ".join(spoken(c, k4)).lower(), 60)
-    J.record("K23 'cancel the reminder' removes it (confirmed, and the list no longer has Jon)", bool(said3) and "jon" not in (said4 or "jon"), f"cancel said={said3!r} list now={said4!r}")
+    J.record("K23 'cancel the reminder' removes it (confirmed, and the list no longer has Jon)", bool(said3) and not re.search(r"\bjoh?n\b", (said4 or "john").lower()), f"cancel said={said3!r} list now={said4!r}")
     # never fires: wait past the original two minutes
     time.sleep(max(0, 140 - (time.time() - t_set)))
     due = c.events(("timed_due", "reminder_due", "reminder_fired"), k3)
-    late = [d for d in spoken(c, k4)[1:] if "call jon" in d.lower()]
+    late = [d for d in spoken(c, k4)[1:] if re.search(r"call joh?n", d.lower())]
     J.record("K23 it never fires after the cancel (nothing due, 'call Jon' not spoken, 140 s after it was set)", not due and not late, f"due={due[:2]} spoken later={late[:2]}", [J.shot("k23")])
 
 
