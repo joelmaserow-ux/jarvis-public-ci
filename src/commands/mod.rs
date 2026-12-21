@@ -99,6 +99,12 @@ static CLAUDE_NAME: LazyLock<Regex> = LazyLock::new(|| {
 static CLOSE_TABS: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^close (?:(?:the )?(\w+) )?(?:(?:last|recent|other|open) )?tabs?(?: (?:i (?:just )?opened|you opened))?$")
 });
+static KEEP_THIS_TAB: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"\b(?:other|others|rest|except|but (?:this|that|the|my|one|it)|apart from|besides|everything but|all but|not|only|instead|without|leave|keep)\b")
+});
+static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:no\b|nope\b|not that|wrong|i said\b|i meant\b|i mean\b|that's not|thats not|that is not|i didn't|i did not|i asked)")
+});
 static CLOSE_IT: LazyLock<Regex> =
     LazyLock::new(|| re(r"^close (?:it|this|that|this one|that one)$"));
 static REOPEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -111,6 +117,20 @@ static REOPEN: LazyLock<Regex> = LazyLock::new(|| {
 static OPEN_APP: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:open|launch|start|run|bring up|pull up|go to|switch to) (?:up )?(?:the |my )?(.+?)(?: app| application| program)?$")
 });
+// Jarvis 1.5.16 (Joel 19 Dec 2026 10:40pm yes to the local fast path): "scroll down to the recipe (on both tabs)"
+// is find-on-page done locally (Ctrl+F, the words, Enter, Esc), with no Claude round trip (K1 spent 2.2 s in Claude).
+static FIND_ON_PAGE: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:scroll|jump|skip|move)(?: (?:back )?(?:down|up))? to (?:the |a |where it says |where )?(?P<what>.+?)",
+        r"(?: (?:section|part|bit|heading))?(?: on (?P<both>both|the two|two|2|both of the|both the) (?:tabs|pages)(?: and (?:tabs|pages))?)?$"
+    ))
+});
+// Words that make a "scroll to ..." target a place, not text to find, or too vague to search for.
+static NOT_FINDABLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"\b(top|bottom|start|end|beginning|middle|it|that|this|there|here|and|then|tab|tabs|page|pages)\b")
+});
+pub const FIND_SAID: &str = "scrolled to ";
+
 static TYPE: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:type|write) (?:out )?(.+)$"));
 static AGAIN: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:again|do (?:it|that) again|one more(?: time)?|once more|repeat(?: that)?)$")
@@ -292,8 +312,25 @@ pub fn match_text(text: &str, ctx: &Context, now: Instant) -> Option<Fast> {
             _ => None,
         };
     }
+    // "close the other tabs" / "close the rest" / "close all but this one" / "close the YouTube tab":
+    // the tab on screen is the one to KEEP (or another named tab), so Ctrl+W here would close the wrong
+    // one. Claude looks at the tab strip first (Joel's laptop log 21 Dec 7:02pm: "close the other tabs"
+    // closed the weather tab he was looking at).
+    // General (FOUNDER-RULE Joel 21 Dec 2026: "it doesn't just have to know how to close other tabs"): a shortcut
+    // never acts on part of a sentence. Words that narrow or flip what to act on, and corrections of the last
+    // request, always go to Claude, for every shortcut, not just tabs.
+    if KEEP_THIS_TAB.is_match(&t) || CORRECTION.is_match(&basic(text)) {
+        return None;
+    }
     if let Some(m) = CLOSE_TABS.captures(&t) {
-        let n = count(m.get(1).map(|g| g.as_str()), 1);
+        let w = m.get(1).map(|g| g.as_str());
+        if let Some(w) = w
+            && number_word(w).is_none()
+            && !w.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None; // a named tab ("close the youtube tab"), not a count
+        }
+        let n = count(w, 1);
         if n == 0 {
             return None; // "close all tabs" / "close those tabs": let Claude look first
         }
@@ -328,6 +365,19 @@ pub fn match_text(text: &str, ctx: &Context, now: Instant) -> Option<Fast> {
             return None; // "reopen outlook" etc.: Claude
         }
         return fast(vec![key("ctrl+shift+t", n)], said_tabs("reopened", n));
+    }
+    if let Some(m) = FIND_ON_PAGE.captures(&t) {
+        let what = m["what"].trim();
+        if !what.is_empty() && what.split(' ').count() <= 4 && !NOT_FINDABLE.is_match(what) {
+            let find = [key("ctrl+f", 1), FastAction::Type(what.to_string()), key("enter", 1), key("escape", 1)];
+            let mut actions = find.to_vec();
+            let both = m.name("both").is_some();
+            if both {
+                actions.push(key("ctrl+shift+tab", 1));
+                actions.extend(find);
+            }
+            return fast(actions, format!("{FIND_SAID}{what}{}", if both { " on both tabs" } else { "" }));
+        }
     }
     for (rx, f) in SIMPLE.iter() {
         if let Some(m) = rx.captures(&t) {

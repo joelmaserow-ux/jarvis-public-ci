@@ -246,6 +246,9 @@ pub(super) fn key(key: &str, pressed: bool) -> Result<(), DesktopError> {
     }
     if pressed {
         crate::overlay::pointerfx::note(crate::overlay::pointerfx::Fx::Key);
+        if vk == VK_ESCAPE {
+            crate::overlay::note_self_escape();
+        }
     }
     send(&[keyboard(vk, code as u16 & 0xff, flags)])
 }
