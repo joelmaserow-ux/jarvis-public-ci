@@ -40,6 +40,14 @@ jobs:
           # 1.3.0: the small fast model reads a sentence while it is still being spoken (Joel 18 Dec 2026: ~1.5 s)
           Invoke-WebRequest -Uri https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin -OutFile dist\Jarvis\ggml-tiny.en.bin
           (Get-Item dist\Jarvis\ggml-tiny.en.bin).Length
+          # 1.6.36: natural British male voice (Piper, offline, en_GB alan), checked by speaking one line here
+          Invoke-WebRequest -Uri https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip -OutFile dist\Jarvis\piper-bin.zip
+          Invoke-WebRequest -Uri https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alan/medium/en_GB-alan-medium.onnx -OutFile dist\Jarvis\voice-gb.onnx
+          Invoke-WebRequest -Uri https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json -OutFile dist\Jarvis\voice-gb.onnx.json
+          Expand-Archive dist\Jarvis\piper-bin.zip -DestinationPath C:\pipertest -Force
+          "Good evening. All systems are ready." | C:\pipertest\piper\piper.exe --model dist\Jarvis\voice-gb.onnx --output_file C:\pipertest\t.wav
+          "piper wav bytes: " + (Get-Item C:\pipertest\t.wav).Length
+          if ((Get-Item C:\pipertest\t.wav).Length -lt 20000) { throw "piper voice smoke failed" }
       - name: Assemble the zip folder
         run: |
           Copy-Item C:\t\release\jarvis.exe dist\Jarvis\jarvis.exe
