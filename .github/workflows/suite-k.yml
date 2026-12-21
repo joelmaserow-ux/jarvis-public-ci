@@ -48,9 +48,29 @@ jobs:
           "Good evening. All systems are ready." | C:\pipertest\piper\piper.exe --model dist\Jarvis\voice-gb.onnx --output_file C:\pipertest\t.wav
           "piper wav bytes: " + (Get-Item C:\pipertest\t.wav).Length
           if ((Get-Item C:\pipertest\t.wav).Length -lt 20000) { throw "piper voice smoke failed" }
+      # 1.6.41: Kokoro voices (George default) run in jarvis-tts.exe, built on its own: sherpa-onnx's Windows libs are
+      # the static C runtime (/MT), jarvis.exe is /MD. The model (126 MB) is not shipped: Jarvis downloads it once.
+      - name: Build the Kokoro voice helper
+        if: hashFiles('tts/Cargo.toml') != ''
+        env: { RUSTFLAGS: '-C target-feature=+crt-static', CARGO_TARGET_DIR: 'C:\tt' }
+        run: cargo build --release --manifest-path tts/Cargo.toml
+      - name: Kokoro voice check (Windows tar unpacks the model, two lines spoken, time per line)
+        if: hashFiles('tts/Cargo.toml') != ''
+        run: |
+          Invoke-WebRequest -Uri https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2 -OutFile C:\k.part
+          New-Item -ItemType Directory -Force C:\kk, C:\ktest | Out-Null
+          tar -xjf C:\k.part -C C:\kk
+          if (-not (Test-Path C:\kk\kokoro-int8-multi-lang-v1_0\model.int8.onnx)) { throw "Windows tar did not unpack the Kokoro model" }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $out = @("Good evening, sir.", "Xero shows twelve unpaid invoices from the Bondi office.") | & C:\tt\release\jarvis-tts.exe --kokoro C:\kk\kokoro-int8-multi-lang-v1_0 --speaker george --output_dir C:\ktest 2> C:\ktest\err.txt
+          "total $($sw.ElapsedMilliseconds) ms"; Get-Content C:\ktest\err.txt | Select-String 'jarvis-tts|OOV'
+          $wavs = @($out | Where-Object { $_ -and (Test-Path $_) })
+          if ($wavs.Count -ne 2) { throw "Kokoro spoke $($wavs.Count) of 2 lines" }
+          foreach ($w in $wavs) { "$w $((Get-Item $w).Length) bytes"; if ((Get-Item $w).Length -lt 20000) { throw "Kokoro line too short" } }
       - name: Assemble the zip folder
         run: |
           Copy-Item C:\t\release\jarvis.exe dist\Jarvis\jarvis.exe
+          if (Test-Path C:\tt\release\jarvis-tts.exe) { Copy-Item C:\tt\release\jarvis-tts.exe dist\Jarvis\jarvis-tts.exe }
           Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE dist\Jarvis\
           Copy-Item -Recurse THIRD_PARTY_LICENSES dist\Jarvis\THIRD_PARTY_LICENSES
           # 1.5.4: ship the Vulkan loader (Apache-2.0) so jarvis.exe starts on a PC with no graphics driver (speech then runs on the CPU)
