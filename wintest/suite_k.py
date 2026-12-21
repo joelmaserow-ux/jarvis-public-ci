@@ -618,7 +618,7 @@ def s21(c, J):
     J.record("K21 'send that' sends it once, with every sentence (first, second and third)", len(turns) == 1 and all(w in whole for w in ("went well", "tabs", "next test")) and "send that" not in whole.split("dictated message")[0],
              f"turns={len(turns)} sent={whole[:400]}")
     # action_full: the whole typed text (the "action" line is cut at 80 characters).
-    typed = " ".join(d for ms, ev, d in c.events(("action_full",), k4) if "Text" in d).lower()
+    typed = " ".join(d for ms, ev, d in c.events(("action_full", "typed_text"), k4)).lower()
     J.record("K21 the message keeps only the corrected time (4, not 3)", ("four" in typed or " 4" in typed) and "three" not in typed and not re.search(r"\b3\b", typed),
              f"typed={typed[:300]}", [J.shot("k21-sent")])
 
