@@ -22,6 +22,45 @@ pub const MAX_FRAMES: usize = 12_000 / 30;
 
 const _: () = assert!(FRAME == 480);
 
+/// 1.6.5 (Suite K5 on 1.6.5: "Actually, don't do that" is 1.6 s long, so no interim ever came and the stop waited for
+/// the pause read, 1.08 s after the last word): while a task runs, a reading comes after 0.75 s of speech, so a change of
+/// mind ("actually, don't do...") is caught mid-sentence. With no task running nothing changes (K12 first-action path).
+/// OWNER: voice/interim.rs TEST: cargo test --lib task_running_reads_sooner
+pub const MIN_FRAMES_TASK: usize = 750 / 30;
+
+/// 1.6.24 (Suite K5, 1.019 s on 1.6.23 + keep-running-interim): while a task runs, readings follow each other every 300 ms
+/// (one at a time, the thread being busy gates them), so "actually, don't do" is read before the last word ends and the
+/// stop does not wait for the pause read. No task running: unchanged (once a second).
+/// OWNER: voice/interim.rs TEST: cargo test --lib task_running_reads_often
+pub const EVERY_FRAMES_TASK: usize = 300 / 30;
+
+/// Set by the app while a task runs.
+pub static TASK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 1.6.24 (Suite K5 on 1.6.24 repeats, 1.10-1.11 s): "scroll down to the recipe" runs as a quick local action, never a
+/// Claude session, so TASK_RUNNING was false when "actually, don't do that" came and readings stayed once a second.
+/// A change of mind follows an action, so for `RECENT_MS` after any action Jarvis reads as if a task were running.
+/// OWNER: voice/interim.rs TEST: cargo test --lib recent_action_reads_often
+pub const RECENT_MS: u64 = 10_000;
+static ACTED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The app calls this when it carries out any action (a quick local one or a step of a task).
+pub fn acted() {
+    ACTED_AT_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A task runs, or an action was carried out in the last `RECENT_MS`.
+pub fn busy_or_recent() -> bool {
+    let at = ACTED_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    TASK_RUNNING.load(std::sync::atomic::Ordering::Relaxed) || (at > 0 && now_ms().saturating_sub(at) < RECENT_MS)
+}
+
 /// Decides when to ask for an interim reading.
 #[derive(Debug, Default)]
 pub struct Pacer {
@@ -32,12 +71,17 @@ impl Pacer {
     /// Called once per 30 ms frame. `busy` is true while the speech thread still owes an earlier interim,
     /// so readings never pile up and CPU stays bounded to one whisper pass at a time.
     pub fn due(&mut self, talking: bool, buffered_frames: usize, busy: bool) -> bool {
+        self.due_with(talking, buffered_frames, busy, busy_or_recent())
+    }
+
+    pub fn due_with(&mut self, talking: bool, buffered_frames: usize, busy: bool, task: bool) -> bool {
         if !talking {
             self.since = 0;
             return false;
         }
         self.since += 1;
-        if busy || self.since < EVERY_FRAMES || !(MIN_FRAMES..=MAX_FRAMES).contains(&buffered_frames) {
+        let (min, every) = if task { (MIN_FRAMES_TASK, EVERY_FRAMES_TASK) } else { (MIN_FRAMES, EVERY_FRAMES) };
+        if busy || self.since < every || !(min..=MAX_FRAMES).contains(&buffered_frames) {
             return false;
         }
         self.since = 0;
@@ -71,6 +115,29 @@ mod tests {
         assert_eq!(at[0], MIN_FRAMES);
         assert!(at.windows(2).all(|w| w[1] - w[0] == EVERY_FRAMES), "{at:?}");
         assert!(*at.last().unwrap() <= MAX_FRAMES);
+    }
+
+    #[test]
+    fn task_running_reads_sooner() {
+        let mut p = Pacer::default();
+        assert_eq!((1..=200).find(|f| p.due_with(true, *f, false, true)), Some(MIN_FRAMES_TASK));
+        let mut p = Pacer::default();
+        assert_eq!((1..=200).find(|f| p.due_with(true, *f, false, false)), Some(MIN_FRAMES));
+    }
+
+    #[test]
+    fn recent_action_reads_often() {
+        assert!(!busy_or_recent() || TASK_RUNNING.load(std::sync::atomic::Ordering::Relaxed));
+        acted();
+        assert!(busy_or_recent());
+    }
+
+    #[test]
+    fn task_running_reads_often() {
+        let mut p = Pacer::default();
+        let at: Vec<usize> = (1..=60).filter(|f| p.due_with(true, *f, false, true)).collect();
+        assert_eq!(at[0], MIN_FRAMES_TASK);
+        assert!(at.windows(2).all(|w| w[1] - w[0] == EVERY_FRAMES_TASK), "{at:?}");
     }
 
     #[test]
