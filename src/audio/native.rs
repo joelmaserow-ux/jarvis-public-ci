@@ -145,6 +145,64 @@ impl AudioBackend for CpalAudio {
     }
 }
 
+/// 1.6.38: Jarvis's own voice is played from Rust (not a separate process) so the audio is known to the echo
+/// canceller. One shared output; `stop_speaker` cuts it off at once.
+static SPEAKER: std::sync::OnceLock<CpalAudio> = std::sync::OnceLock::new();
+
+impl CpalAudio {
+    /// Play 24 kHz mono and wait until it has been heard, or `cancel()` says stop (then the output is flushed).
+    fn play_wait(&self, pcm: &[i16], cancel: &dyn Fn() -> bool) -> Result<(), AudioError> {
+        let generation = self.output.lock().unwrap().generation;
+        let (tx, progress) = {
+            let mut output = self.output.lock().unwrap();
+            if output.player.is_none() {
+                output.player = Some(Player::open()?);
+            }
+            let p = output.player.as_ref().unwrap();
+            (p.tx.clone(), p.progress.clone())
+        };
+        for packet in pcm.chunks(480) {
+            loop {
+                if cancel() || self.output.lock().unwrap().generation != generation {
+                    return Ok(());
+                }
+                match tx.try_reserve() {
+                    Ok(slot) => {
+                        progress.packets.fetch_add(1, Ordering::Release);
+                        slot.send(packet.to_vec());
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+        while self.is_playing() {
+            if cancel() || self.output.lock().unwrap().generation != generation {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn flush_now(&self) {
+        let mut output = self.output.lock().unwrap();
+        output.generation += 1;
+        output.player = None;
+    }
+}
+
+pub(super) fn speaker_play(pcm_24k: &[i16], cancel: &dyn Fn() -> bool) -> Result<(), AudioError> {
+    SPEAKER.get_or_init(CpalAudio::default).play_wait(pcm_24k, cancel)
+}
+
+pub(super) fn speaker_stop() {
+    if let Some(s) = SPEAKER.get() {
+        s.flush_now();
+    }
+}
+
 fn microphone(
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
     failed: mpsc::Sender<AudioError>,
@@ -169,6 +227,8 @@ where
     let mut resample = Converter::new(config.sample_rate, 16_000);
     let mut packet = Vec::with_capacity(CAPTURE_SAMPLES);
     let channels = usize::from(config.channels);
+    // 1.6.38 FIX-CLASS own-voice-heard-as-the-person: the mic is cleaned of Jarvis's own voice (the audio it played).
+    let mut canceller = super::aec::wanted().then(super::aec::Canceller::new);
     device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -181,6 +241,10 @@ where
                         // Never block the hardware callback on a slow consumer.
                         let complete =
                             std::mem::replace(&mut packet, Vec::with_capacity(CAPTURE_SAMPLES));
+                        let complete = match canceller.as_mut() {
+                            Some(c) => c.process(&complete),
+                            None => complete,
+                        };
                         let _ = tx.try_send(Ok(complete));
                     }
                 });
@@ -234,6 +298,9 @@ fn output<T: SizedSample + FromSample<f32>>(
 ) -> Result<Stream, cpal::Error> {
     let mut resample = Converter::new(24_000, config.sample_rate);
     let mut samples = VecDeque::with_capacity(config.sample_rate.div_ceil(50) as usize);
+    // 1.6.38: what goes to the speakers is also handed (at 16 kHz) to the echo canceller as its reference.
+    let mut to_ref = Converter::new(config.sample_rate, 16_000);
+    let mut reference: Vec<i16> = Vec::with_capacity(512);
     device.build_output_stream(
         config,
         move |data: &mut [T], info| {
@@ -252,11 +319,17 @@ fn output<T: SizedSample + FromSample<f32>>(
                         completed += 1;
                     }
                 }
-                frame.fill(T::from_sample(samples.pop_front().unwrap()));
+                let value = samples.pop_front().unwrap();
+                frame.fill(T::from_sample(value));
+                to_ref.push(value, |r| reference.push(i16::from_sample(r)));
                 played += 1;
                 if samples.is_empty() {
                     completed += 1;
                 }
+            }
+            if !reference.is_empty() {
+                super::aec::push_reference(&reference);
+                reference.clear();
             }
             if played > 0 {
                 let duration =
