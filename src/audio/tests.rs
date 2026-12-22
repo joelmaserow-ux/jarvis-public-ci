@@ -25,3 +25,10 @@ async fn mock_retains_capture_during_barge_in_and_allows_replay() {
     drop(capture);
     assert!(audio.push_capture(vec![1]).is_err());
 }
+
+#[test]
+fn a_failed_output_stream_is_not_used_again() {
+    assert!(super::stream_dead(Some("device not available"), false));
+    assert!(super::stream_dead(None, true));
+    assert!(!super::stream_dead(None, false));
+}
