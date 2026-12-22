@@ -94,6 +94,14 @@ impl Win32Desktop {
             height: 1,
         })
         .map_err(|error| DesktopError::Unavailable(error.to_string()))?;
+        // 1.5.33 (Joel 20 Dec 2026 11:39am: "I want the mouse to always be on screen when Jarvis is open"): Jarvis's
+        // own pointer starts in the middle of the main screen, so its ring shows from the moment Jarvis opens.
+        if input::own_pointer().is_none()
+            && let Ok(monitors) = desktop.monitors()
+            && let Some(m) = monitors.iter().find(|m| m.primary).or(monitors.first())
+        {
+            let _ = input::move_to(m.bounds.x + m.bounds.width as i32 / 2, m.bounds.y + m.bounds.height as i32 / 2);
+        }
         Ok(desktop)
     }
 }
@@ -232,6 +240,25 @@ impl Driver for Win32Desktop {
                     .then(|| String::from_utf16_lossy(&class[..class_len as usize])),
                 bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
             }))
+        }
+    }
+
+    fn close_button(&self, x: i32, y: i32) -> Option<String> {
+        let _pixels = PhysicalPixels::enter().ok()?;
+        unsafe {
+            let root = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+            // Dialogs and popups belong to another window: closing those is normal work.
+            if root.is_null() || !GetWindow(root, GW_OWNER).is_null() {
+                return None;
+            }
+            let at = (((y as u16 as u32) << 16) | x as u16 as u32) as i32 as LPARAM;
+            let mut hit = 0usize;
+            if SendMessageTimeoutW(root, WM_NCHITTEST, 0, at, SMTO_ABORTIFHUNG, 100, &mut hit) == 0 || hit as u32 != HTCLOSE {
+                return None;
+            }
+            let mut title = [0u16; 256];
+            let n = GetWindowTextW(root, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+            Some(String::from_utf16_lossy(&title[..n]))
         }
     }
 
