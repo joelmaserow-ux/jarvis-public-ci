@@ -904,7 +904,52 @@ def s29(c, J):
     J.record("K29b a fact told earlier ('my dog is called Biscuit') is recalled in a new session", bool(ans), f"saved lines={saved[:2]} after restart said={written(c, k2)[:200]!r}", [J.shot("k29-memory")])
 
 
-SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19, 20: s20, 21: s21, 22: s22, 23: s23, 24: s24, 25: s25, 26: s26, 27: s27, 28: s28, 29: s29}
+def s30(c, J):
+    """22 Dec 2026 laptop test: the weather tab was opened, closed, then looked up again in a new Chrome window.
+    Part 1, real Claude: weather, then a follow-up question, never adds a window or loses the first page. Part 2, scripted
+    brain (planted): a click on a window's X and Alt+F4 that nobody asked for are both refused and the window stays."""
+    web = lambda: [t["url"] for t in tabs() if t.get("url", "").startswith("http")]
+    def chrome_windows():
+        import ctypes
+        u = ctypes.windll.user32; n = []
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def cb(h, _):
+            b = ctypes.create_unicode_buffer(300); u.GetWindowTextW(ctypes.c_void_p(h), b, 300)
+            if u.IsWindowVisible(ctypes.c_void_p(h)) and b.value.endswith("Google Chrome"): n.append(b.value)
+            return True
+        u.EnumWindows(cb, 0); return n
+    k, _ = c.speak(clip("bondiweb", 0)); done = wait_for(lambda: c.events(("task_secs",), k), 120); time.sleep(3)
+    t1, w1 = web(), chrome_windows()
+    k2, _ = c.speak(clip("rainstop", 1)); done2 = wait_for(lambda: c.events(("task_secs",), k2), 120); time.sleep(3)
+    t2, w2 = web(), chrome_windows()
+    plans = [d[:160] for ms, ev, d in c.events(("page_plan",), k)]
+    J.record("K30 'go to the weather at Bondi' opens one page", bool(done) and len(t1) == 1, f"pages={t1} windows={w1} plans={plans}", [J.shot("k30-first")])
+    J.record("K30 the follow-up question is answered from the page already open (no extra tab, no new window, nothing closed)",
+             bool(done2) and len(t1) >= 1 and len(t2) == len(t1) and len(w2) == len(w1),
+             f"pages before={t1} after={t2} windows before={w1} after={w2} plans={plans} said={written(c, k2)[-200:]!r}", [J.shot("k30-followup")])
+    # Part 2: planted
+    title = "Jarvis CI keep me"
+    p, _o = J.start_form(title, "k30-form.txt"); time.sleep(1.5)
+    import ctypes
+    sw, sh = ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
+    l, t, r, b = J.find_window(title)[1]
+    x = {"name": "click", "args": {"target": {"point": {"x": round((r - 28) / (sw - 1), 4), "y": round((t + 16) / (sh - 1), 4)}}}}
+    script = os.path.join(J.WORK, "k30-stub.json")
+    json.dump([{"calls": [x], "say": "x"}, {"calls": [{"name": "key", "args": {"chord": ["Alt", "F4"]}}], "say": "y"}, {"calls": [], "say": "Left it open."}], open(script, "w"))
+    c.env = dict(c.env, JARVIS_CLAUDE=os.path.join(J.STUB_DIR, "claude.cmd"), STUB_SCRIPT=script)
+    c.restart()
+    l, t, r, b = J.find_window(title)[1]; J.click((l + r) // 2, (t + b) // 2)
+    k3, _ = c.speak(clip("askcapital", 0)); wait_for(lambda: c.events(("task_secs",), k3), 60); time.sleep(2)
+    refused = [d for ms, ev, d in c.events(("unasked_close_refused",), k3)]
+    acts = [d for ms, ev, d in c.events(("action",), k3)]
+    J.record("K30 an unasked click on a window's X and an unasked Alt+F4 are both refused and the window stays open",
+             any(d.startswith("X of") for d in refused) and any("F4" in d for d in refused) and J.find_window(title) is not None and p.poll() is None,
+             f"refused={refused} acts={acts} form at={(l, t, r, b)} screen={(sw, sh)}", [J.shot("k30-planted")])
+    try: p.kill()
+    except Exception: pass
+
+
+SC = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9, 10: s10, 11: s11, 12: s12, 13: s13, 14: s14, 15: s15, 16: s16, 17: s17, 18: s18, 19: s19, 20: s20, 21: s21, 22: s22, 23: s23, 24: s24, 25: s25, 26: s26, 27: s27, 28: s28, 29: s29, 30: s30}
 
 
 def run(Jmod):
