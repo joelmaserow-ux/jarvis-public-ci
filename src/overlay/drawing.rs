@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::OverlayShape;
 use crate::desktop::{NormPoint, Rect};
 
-pub const DEFAULT_SIZE: u32 = 22;
+/// 1.6.34 (Joel 21 Dec 2026: "it typed in very small words"): text Jarvis writes on screen starts big enough to read
+/// from his chair (was 22 px).
+pub const DEFAULT_SIZE: u32 = 34;
 pub const MIN_SIZE: u32 = 12;
 pub const MAX_SIZE: u32 = 96;
 /// The X chip is a square this many pixels wide.
@@ -15,8 +17,10 @@ pub const X_SIZE: u32 = 22;
 /// How far outside a drawing the pointer still counts as hovering it.
 pub const HOVER_MARGIN: i32 = 10;
 /// Reply text wraps at this many characters per line, and is cut after this many lines.
-pub const WRAP_CHARS: usize = 60;
+pub const WRAP_CHARS: usize = 46;
 pub const MAX_LINES: usize = 6;
+/// Font size of a label chip.
+pub const LABEL_PX: f32 = 28.0;
 
 /// Colour and size of the text drawn on screen (the reply text and written text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,20 @@ pub fn colour_by_name(name: &str) -> Option<[u8; 3]> {
         "white" => [255, 255, 255],
         "black" => [10, 10, 10],
         "grey" | "gray" => [150, 150, 150],
+        "gold" => [255, 200, 40],
+        "brown" => [140, 90, 50],
+        "silver" => [200, 205, 215],
+        "teal" => [30, 170, 160],
+        "navy" | "dark blue" => [25, 50, 140],
+        "magenta" => [220, 50, 200],
+        "lime" => [150, 230, 40],
+        "violet" => [140, 90, 230],
+        "dark red" | "maroon" => [140, 25, 35],
+        "dark green" => [20, 110, 50],
+        "beige" | "cream" => [240, 225, 190],
+        "red orange" | "red-orange" => [245, 90, 30],
+        "light grey" | "light gray" => [205, 205, 210],
+        "dark grey" | "dark gray" => [85, 85, 90],
         _ => return None,
     })
 }
@@ -203,12 +221,14 @@ pub fn text_block(lines: &[String], size: u32, pad: u32) -> (u32, u32) {
 
 /// The chip a label sits in (desktop pixels), kept inside the workspace.
 pub fn label_rect(x: i32, y: i32, text: &str, workspace: Rect) -> Rect {
-    let width = (text.chars().count().min(40) as u32 * 10 + 24).min(workspace.width);
+    // 1.6.34: labels are drawn at LABEL_PX (was 14 px, too small to read).
+    let width = (text.chars().count().min(48) as u32 * char_width(LABEL_PX as u32) + 32).min(workspace.width);
+    let height = line_height(LABEL_PX as u32) + 16;
     Rect {
         x: x.min(workspace.x + (workspace.width - width) as i32),
-        y: y.min(workspace.y + workspace.height.saturating_sub(32) as i32),
+        y: y.min(workspace.y + workspace.height.saturating_sub(height) as i32),
         width,
-        height: 32,
+        height,
     }
 }
 
@@ -268,6 +288,40 @@ pub fn layout(
                 let (x, y) = px(at);
                 (label_rect(x, y, text, workspace), vec![text.clone()])
             }
+            OverlayShape::Art { parts } => {
+                // One box round every part, at the start and the end of any slide, so one X removes the whole drawing.
+                let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                for part in parts {
+                    let (mx, my) = match part.anim {
+                        super::art::Anim::Move { dx, dy, .. } => (dx, dy),
+                        _ => (0.0, 0.0),
+                    };
+                    let r = if part.kind == super::art::ArtKind::Disc { part.radius_px.clamp(1.0, 4000.0).ceil() as i32 + 4 } else { 6 };
+                    for q in &part.points {
+                        let (cx, cy) = px(q);
+                        let (ex, ey) = (cx + (mx * f64::from(bounds.width)) as i32, cy + (my * f64::from(bounds.height)) as i32);
+                        x0 = x0.min(cx.min(ex) - r);
+                        y0 = y0.min(cy.min(ey) - r);
+                        x1 = x1.max(cx.max(ex) + r);
+                        y1 = y1.max(cy.max(ey) + r);
+                    }
+                }
+                if x0 > x1 {
+                    (Rect { x: bounds.x, y: bounds.y, width: 1, height: 1 }, vec![])
+                } else {
+                    (Rect { x: x0, y: y0, width: (x1 - x0) as u32 + 1, height: (y1 - y0) as u32 + 1 }, vec![])
+                }
+            }
+            OverlayShape::Svg(o) => {
+                // The placed box moved by its offset and grown by its scale, so the X sits on the object.
+                let (x, y, w, h) = super::svgart::placed(o, f64::from(bounds.x), f64::from(bounds.y), f64::from(bounds.width), f64::from(bounds.height));
+                let (x, y) = (x + o.dx * f64::from(bounds.width), y + o.dy * f64::from(bounds.height));
+                let grow = o.scale.max(0.05);
+                let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                let (w, h) = (w * grow, h * grow);
+                (Rect { x: (cx - w / 2.0) as i32, y: (cy - h / 2.0) as i32, width: w.max(1.0) as u32, height: h.max(1.0) as u32 }, vec![])
+            }
+            OverlayShape::Edit(_) => (Rect { x: bounds.x, y: bounds.y, width: 1, height: 1 }, vec![]),
             OverlayShape::Text { at, text } => {
                 let (x, y) = px(at);
                 let lines = wrap(text, WRAP_CHARS);
