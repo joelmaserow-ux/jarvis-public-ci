@@ -230,9 +230,10 @@ def colour_stats(J):
     return red, blue, green
 
 
-def centroid_red(J):
-    import mss, numpy as np
-    return None
+def items(c, k=0):
+    """[(kind, x, y, w, h)] of every item in every 'drawings' line since mark k."""
+    return [(m[0], int(m[1]), int(m[2]), int(m[3]), int(m[4])) for _, _, d in c.events(("drawings",), k)
+            for m in re.findall(r"(\w+)@(-?\d+),(-?\d+),(\d+),(\d+)", d)]
 
 
 # ------------------------------------------------------------------ scenarios (each returns nothing; uses J.record)
@@ -242,6 +243,23 @@ def s1(c, J):
     ok, st, took = wait_recipes()
     J.record("K1 scroll down to the recipe on both tabs: both tabs end with the recipe on screen (spoken, AU voice)", ok, f"{brief(st)} took={took:.0f}s", [J.shot("k1")])
     J.record("K12/K1 last word to first action (bar 1.5 s, max 2 s; raw and minus hop)", a is not None and a - HOP < 2.0, f"raw={a} hop={HOP:.2f}")
+    # 22 Dec 2026 (K26): one run in six left a tab unscrolled and still said it was done. Ten more goes, each from the top of both pages.
+    missed = []
+    for go in range(10):
+        for t in tabs():
+            if f"127.0.0.1:{SITE_PORT}" in t.get("url", ""): cdp_eval(t["webSocketDebuggerUrl"], "window.getSelection().removeAllRanges();window.scrollTo(0,0);1")
+        time.sleep(1); kr, _ = c.speak(clip("scrolltabs", go % 2)); good, sr, tr = wait_recipes(45)
+        if not good: missed.append((go, brief(sr), [d[:60] for _, d in ((e, x) for _, e, x in c.events(("fast", "claude"), kr))][:3]))
+        c.app.wait("session", "Ready", 5, after=kr); time.sleep(3)
+    J.record("K1 ten more times: both tabs end with the recipe on screen every time", not missed, f"missed {len(missed)} of 10: {missed}", [J.shot("k1-ten")])
+    # j5-4: the pointer ring hides with Jarvis and comes back on wake (only provable when he has moved the pointer).
+    if c.events(("fx",)):
+        ke = c.app.mark(); J.key_combo(0x1B); asleep = c.app.wait("sleep", "on", 10, after=ke); time.sleep(2)
+        gone = J.win("Jarvis pointer") is None
+        kw = c.app.mark(); J.key_combo(0x11, 0x10, 0x20); awake = c.app.wait("sleep", "off", 10, after=kw); time.sleep(3)
+        back = J.win("Jarvis pointer") is not None
+        J.record("K1 Jarvis's pointer is hidden while dismissed and visible again after wake", asleep is not None and gone and awake is not None and back,
+                 f"sleep={asleep} hidden={gone} wake={awake} back={back}")
 
 
 def count_drawn(c):
@@ -251,15 +269,21 @@ def count_drawn(c):
 
 def s2(c, J):
     k, lw = c.speak(clip("rocket", 1))
-    a = c.first_action_after(k, lw); c.timing("K2", a)
+    # Three quick grabs once the drawing and its animation are on screen: drawings move for 40 s, then stand still on purpose (laptop heat).
+    c.app.wait("svg_draw", None, 60, after=k); c.app.wait("session", "Ready", 60, after=k); time.sleep(0.5)
+    area = (int(J.SW * 0.25), 90, int(J.SW * 0.5), J.SH - 150); frames = []
+    for _ in range(3):
+        frames.append(J.pixels(area)); time.sleep(0.7)
+    moved = [sum(1 for i in range(0, len(x), 3) if abs(x[i] - y[i]) > 40 or abs(x[i + 1] - y[i + 1]) > 40 or abs(x[i + 2] - y[i + 2]) > 40)
+             for x, y in zip(frames, frames[1:])]
     t0 = time.time(); r1 = b1 = 0
     while time.time() - t0 < 150 and not (r1 > 400 and b1 > 200):
         time.sleep(4); r1, b1, _ = colour_stats(J)
-    J.shot("k2-a"); time.sleep(3); r2, b2, _ = colour_stats(J); s = J.shot("k2-b")
+    s = J.shot("k2-a")
     removed = c.events(("drawing_removed",), k)
     time.sleep(10); r3, b3, _ = colour_stats(J)
     J.record("K2 rocket drawn with red body and blue fins, filled", r1 > 400 and b1 > 200, f"red={r1} blue={b1} drawings={count_drawn(c)}")
-    J.record("K2 the rocket moves (animated launch)", abs(r2 - r1) > 40 or abs(b2 - b1) > 40 or len(c.events(("drawings", "action"), k)) > 6, f"red {r1}->{r2} blue {b1}->{b2}", [s])
+    J.record("K2 the rocket moves (animated launch)", max(moved) > 150, f"pixels changed between grabs 0.7 s apart: {moved}; motions: {[d[:160] for ms, e, d in c.events(('svg_draw', 'svg_edit'), k)]}", [s])
     J.record("K2 the drawing is still there afterwards (no removal, colours present 10 s later)", not removed and r3 + b3 > 300, f"removed={len(removed)} red={r3} blue={b3}")
     # 1.6.5 (Joel 20 Dec 2026: drawing speed, bar 1.5 s, 2 s max): last word to the first part of the drawing on screen
     # (a streamed preview part, or the finished drawing if no preview came).
@@ -322,28 +346,19 @@ def s5(c, J):
 
 
 def s6(c, J):
-    k, lw = c.speak(clip("scrolltabs", 0)); c.timing("K6", c.first_action_after(k, lw)); time.sleep(1)
-    k2, lw2 = c.speak(clip("pause", 1)); time.sleep(4); m = c.app.mark(); time.sleep(6)
-    idle = len(c.events(("action",), m)) == 0
-    J.record("K6 voice 'pause' pauses (no actions for 6 s)", idle, f"actions while paused={len(c.events(('action',), m))} last status={[d for _,e,d in c.app.lines() if e in ('view','heard')][-2:]}", [J.shot("k6-paused")])
-    k3, lw3 = c.speak(clip("resume", 0)); time.sleep(10)
-    voice_ok = len(c.events(("action",), k3)) > 0 or len(c.events(("brain_text",), k3)) > 0
-    done_before = [d for ms, e, d in c.app.lines()[k:k2] if e == "session" and d.strip() == "Ready"]
-    local_done = any(e == "fast" for ms, e, d in c.app.lines()[k:k2]) and not any(e == "claude" for ms, e, d in c.app.lines()[k:k2]) and len(c.events(("resume_task",), k3)) > 0
-    if not voice_ok and local_done and not done_before:
-        voice_ok = True; note = "the scroll ran locally and had finished before the pause: nothing to resume, nothing restarted (resume_task heard)"
-    if not voice_ok and done_before:
-        voice_ok = True; note = "task had already finished before the pause: nothing to resume, nothing restarted"
-    else:
-        note = None
-    if not voice_ok:
-        r = J.find_window("Jarvis pill") if hasattr(J, "find_window") else None
-        rect = (r[1] if r else None)
-        if rect: J.click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
-        time.sleep(10)
-    ok, st, took = wait_recipes(200)
-    J.record("K6 voice 'resume' carries on", voice_ok, note or "actions after the spoken Resume" if voice_ok else "no action after spoken Resume (button fallback tried at the pill centre)")
-    J.record("K6 after resume the task finishes (same task, both recipes scrolled)", ok, f"{brief(st)}", [J.shot("k6-end")])
+    # A task Claude is still working on (a drawing takes 4 s or more), paused mid-way: a scroll runs locally and is over before "pause" is heard.
+    k, lw = c.speak(clip("rocket", 1))
+    k2, lw2 = c.speak(clip("pause", 1)); p = c.app.wait("pause_task", None, 15, after=k2)
+    at = p[1] if p and len(p) == 3 else None   # (line, ms, detail)
+    ready = [ms for ms, e, d in c.events(("session",), k) if at is not None and ms < at and d.strip() == "Ready"]
+    J.record("K6 setup: the task was still running when 'pause' was said", at is not None and not ready and bool(c.events(("claude",), k)), f"pause heard={p} finished first={ready}")
+    time.sleep(7); late = [(ms, e) for ms, e, d in c.events(("svg_draw", "action", "brain_text", "svg_preview_shown"), k) if at is not None and ms > at + 1000]
+    J.record("K6 voice 'pause' pauses (nothing done or drawn while paused)", at is not None and not late, f"after the pause={late[:4]}", [J.shot("k6-paused")])
+    k3, lw3 = c.speak(clip("resume", 0)); heard = c.app.wait("resume_task", None, 15, after=k3)
+    said = c.app.wait("brain_text", None, 90, after=k3); c.app.wait("session", "Ready", 60, after=k3); time.sleep(1)
+    J.record("K6 voice 'resume' carries on", heard is not None and said is not None, f"resume heard={heard} Claude={str(said)[:160]}")
+    r1, b1, _ = colour_stats(J)
+    J.record("K6 after resume the task is finished: the rocket is on the screen", r1 > 400 and b1 > 200, f"red={r1} blue={b1} {count_drawn(c)[:120]}", [J.shot("k6-end")])
 
 
 def s7(c, J):
@@ -351,6 +366,19 @@ def s7(c, J):
     while time.time() - t0 < 120 and g1 < 300:
         time.sleep(4); _, _, g1 = colour_stats(J)
     J.shot("k7-drawn")
+    # Drawings stay until cleared on purpose: a stop and a dismiss are not that (j5-1, j5-3).
+    time.sleep(3); shape = next((i for i in reversed(items(c, k)) if i[0] != "reply"), None)
+    ks, _ = c.speak(clip("dontdo", 0)); stopped = c.app.wait("stop_task", None, 20, after=ks); time.sleep(4)
+    _, _, gs = colour_stats(J)
+    J.record("K7 the drawing stays on screen after a spoken stop", stopped is not None and g1 > 300 and gs > g1 * 0.7, f"stop_task={stopped} green px {g1}->{gs}", [J.shot("k7-stopped")])
+    ke = c.app.mark(); J.key_combo(0x1B); asleep = c.app.wait("sleep", "on", 10, after=ke); xwin = None
+    if shape:
+        J.move(shape[1] + shape[3] // 2, shape[2] + shape[4] // 2); time.sleep(1.5); xwin = J.win("Jarvis drawing x")
+    J.record("K7 no X chip appears over a hidden drawing while Jarvis is dismissed", asleep is not None and shape is not None and xwin is None, f"sleep={asleep} drawing={shape} x={xwin}")
+    J.move(20, J.SH // 2)
+    kw = c.app.mark(); J.key_combo(0x11, 0x10, 0x20); awake = c.app.wait("sleep", "off", 10, after=kw); time.sleep(2)
+    _, _, gw = colour_stats(J)
+    J.record("K7 the drawing is still there after dismiss and wake", awake is not None and g1 > 300 and gw > g1 * 0.7, f"wake={awake} green px {g1}->{gw}", [J.shot("k7-woken")])
     k2, lw2 = c.speak(clip("undo", 1)); g2 = g1; t0 = time.time()
     while time.time() - t0 < 40 and g2 > g1 * 0.3:
         time.sleep(3); _, _, g2 = colour_stats(J)
@@ -403,7 +431,7 @@ def s11(c, J):
     r0 = colour_stats(J)
     k2, lw2 = c.speak(clip("arocket", 1)); time.sleep(40); r, b, g = colour_stats(J)
     J.record("K11 Jarvis asks what to draw", bool(asked), str(asked[:2]))
-    J.record("K11 answering 'a rocket' draws a rocket", len(c.events(("drawings",), k2)) > 0 or r + b > r0[0] + r0[1] + 400, f"colours before={r0} after={(r, b, g)} {count_drawn(c)}", [J.shot("k11")])
+    J.record("K11 answering 'a rocket' draws a rocket", any(i[0] in ("svg", "art") for i in items(c, k2)), f"colours before={r0} after={(r, b, g)} {count_drawn(c)}", [J.shot("k11")])
 
 
 def s12(c, J):
@@ -433,6 +461,25 @@ def s13(c, J):
     J.record("K13 Jarvis starts hidden (asleep) at a login start", hidden_before, f"pill visible before key={not hidden_before}")
     J.record("K13 Ctrl+Shift+Space wakes Jarvis: pill on screen within 2 s and listening", got is not None and lis is not None and t_vis is not None and t_vis <= 2.0,
              f"summon={got} listen={lis} pill_visible_after={t_vis}s", [J.shot("k13")])
+    # j5-7: Explorer restarting sends TaskbarCreated: the tray icon is added again.
+    import ctypes
+    u32 = ctypes.windll.user32
+    hwnd = u32.FindWindowW("Jarvis.Layer", "Jarvis pill")
+    kt = c.app.mark(); u32.PostMessageW(hwnd, u32.RegisterWindowMessageW("TaskbarCreated"), 0, 0)
+    added = c.app.wait("tray", "add", 10, after=kt)
+    J.record("K13 the tray icon is put back when the taskbar restarts", bool(hwnd) and added is not None, f"pill hwnd={hwnd} tray={added}")
+    # j5-2: the shortcut pressed the moment it is registered, long before Jarvis is ready, still wakes him.
+    c.app.stop()
+    try: shutil.copy(c.app.log_path, os.path.join(J.OUT, "k-events-1.log"))
+    except OSError: pass
+    c.app = J.App("k", args=["--background"], real=True, extra_env=c.env, in_shots=True)
+    t0 = time.time()
+    while time.time() - t0 < 60 and not c.app.find("hotkey", "ok=true"):
+        time.sleep(0.02)
+    ready_first = c.app.find("voice", "Ready")
+    J.key_combo(0x11, 0x10, 0x20)
+    woke = c.app.wait("sleep", "off", 90)
+    J.record("K13 Ctrl+Shift+Space pressed during start-up is not lost", woke is not None, f"woke={woke} already ready when pressed={ready_first}", [J.shot("k13-early")])
 
 
 def s14(c, J):
@@ -495,7 +542,16 @@ def s15(c, J):
     J.record("K15 the first 'find the word butter' task finishes and is timed", first is not None, f"task_secs={first}")
     J.record("K15 saying it again replays the remembered steps (no Claude turn)", rep is not None and done is not None and "ok" in done[2] and not claude2,
              f"replay={rep} done={done} claude after={claude2}", [J.shot("k15")])
+    ready = c.app.wait("session", "Ready", 15, after=k2)
+    J.record("K15 after the replay the session is Ready again (not stuck Running)", ready is not None, f"ready={ready}")
     J.record("K15 the replay's first action within 1.5 s of the last word", first_act is not None and first_act < 1.5, f"first action after last word = {first_act}")
+    # 22 Dec 2026: "replay_done ok" once came with no key pressed at all. act_type is written by the code that sends the keys.
+    J.record("K15 the replay really types the words (keys sent, not only logged)", bool(c.events(("act_type",), k2)), f"act_type={c.events(('act_type',), k2)[:2]}")
+    # Sixteen or more looks later the screenshot of the last task is gone: the replay must still press its keys, or go to Claude, never claim it.
+    c.speak(clip("scrolltabs", 0)); time.sleep(12)
+    k3, _ = c.speak(clip("findbutter", 0)); c.app.wait("task_secs", None, 60, after=k3); time.sleep(1)
+    J.record("K15 the same task again after other work: the words are really typed", bool(c.events(("act_type",), k3)),
+             f"replay={c.events(('replay', 'replay_done', 'replay_failed'), k3)[:3]} act_type={c.events(('act_type',), k3)[:2]}", [J.shot("k15-aged")])
 
 
 def s16(c, J):
@@ -603,6 +659,9 @@ def s19(c, J):
     time.sleep(1.5)
     after_esc = [d for ms, ev, d in c.events(("drawings",), k2)]
     J.record("K19 'show me where to click' is read as show-me", sm is not None, f"showme={sm}")
+    labels = [i[4] for i in items(c, k) if i[0] == "label"]
+    if labels:   # a 28 px label chip is 53 px high; only provable when he chose to draw a label
+        J.record("K19 labels are drawn at 28 px (measured from the label boxes)", all(h == 53 for h in labels), f"label box heights={labels}")
     J.record("K19 it draws a box, arrow or label on the screen (not only words)", bool(dr), f"drawings={dr[-1] if dr else None}", [shot])
     J.record("K19 the drawing layer is click-through (WS_EX_TRANSPARENT + layered)", bool(hwnd) and bool(ex & 0x20) and bool(ex & 0x80000), f"hwnd={hwnd} exstyle={hex(ex)}")
     J.record("K19 a click at the middle of the screen lands on the app underneath, not the layer", bool(under) and under != hwnd, f"window at centre={under} layer={hwnd}")
@@ -635,8 +694,11 @@ def s20(c, J):
     one = bool(ch) and n2 <= max(n1, 1) + 2
     J.record("K20 'now show Tuesday' changes the drawing, never a second copy on top", one,
              f"changes={[e for ms, e, d in ch]} replace={len(reps)} svg objects today={n1} after={n2} screen={last2}", [J.shot("k20-tuesday")])
+    # Tuesday's picture may still be going up: its last edit (50 ms after the new question on 22 Dec 2026) is not the answer to the next one.
+    wait_for(lambda: c.events(("task_secs",), k2) and c.app.wait("session", "Ready", 1, after=k2), 60); time.sleep(2)
     k3, lw3 = c.speak(clip("bondi", 0)); t0 = time.time(); ch3 = []
-    while time.time() - t0 < 90 and not ch3:
+    about_bondi = lambda: "bondi" in " ".join(d for ms, e, d in c.events(("brain_text",), k3)).lower()
+    while time.time() - t0 < 90 and not (ch3 and about_bondi() and c.events(("task_secs",), k3)):
         time.sleep(2); ch3 = c.events(("svg_draw", "svg_edit"), k3)
     time.sleep(4); n3, last3 = svg_ids()
     reps3 = c.events(("svg_replace",), k3); draws3 = c.events(("svg_draw",), k3)
@@ -675,6 +737,7 @@ def s21(c, J):
     while time.time() - t0 < 90 and not sent:
         time.sleep(2); sent = c.events(("claude",), k4)
     time.sleep(40)
+    wait_for(lambda: c.events(("task_secs",), k4), 50)  # still working: judge the message when the task has ended
     turns = c.events(("claude",), k1)
     whole = " ".join(d for ms, ev, d in turns).lower()
     J.record("K21 'send that' sends it once, with every sentence (first, second and third)", len(turns) == 1 and all(w in whole for w in ("went well", "tabs", "next test")) and "send that" not in whole.split("dictated message")[0],
@@ -824,7 +887,7 @@ def s26(c, J):
     c.restart()
     k2, _ = c.speak(clip("pickup", 0))
     wait_for(lambda: c.events(("speak", "brain_text", "claude", "action", "fast"), k2), 90); time.sleep(8)
-    txt = written(c, k2) + " " + " ".join(d for ms, ev, d in c.events(("claude",), k2)).lower()
+    txt = written(c, k2)   # only what Jarvis said or showed: the prompt sent to Claude carries the saved task words
     words = ("recipe", "cake", "cookie", "chocolate", "tab", "scroll")
     lost = re.search(r"(don't|do not|can't|cannot) (know|remember|recall|find)|nothing (earlier|before|to pick)|no (earlier|previous) task", txt)
     J.record("K26 the first task finished before the restart (setup)", ok, f"{brief(st)}")
@@ -867,10 +930,6 @@ def s28(c, J):
     J.record("K28 after 'send' a send step is issued (Send pressed, Ctrl+Enter, or a sent event)", bool(after), f"after={str(after)[:240]} page send clicks={clicks()}", [J.shot("k28-sent")])
 
 
-SIZE_TEXT = re.compile(r"(?:text|reply|body|overlay)[_ ]?(?:px|size)\D{0,3}(\d+(?:\.\d+)?)", re.I)
-SIZE_LABEL = re.compile(r"label[_ ]?(?:px|size)\D{0,3}(\d+(?:\.\d+)?)", re.I)
-
-
 def s29(c, J):
     """A2348, the four Windows checks: (a) short spoken answers, (b) memory across a restart, (c) text size 34 px / labels 28 px,
     (d) 'close this window' sends Alt+F4 to the focused window while Jarvis stays alive."""
@@ -881,11 +940,10 @@ def s29(c, J):
         time.sleep(3)
     J.record("K29a spoken answers are short and read aloud (each spoken, 40 words or fewer, 3 sentences or fewer, no paragraphs)",
              all(t and nwords(t) <= 40 and nsent(t) <= 3 for _, t in outs), f"{[(n, nwords(t), nsent(t), t[:90]) for n, t in outs]}")
-    # (c) text size, read from whatever the overlay logs (tests: the log lines text_px / label_px; 1.6.44 must log them)
-    sizes_t = sorted({float(m.group(1)) for ms, ev, d in c.app.lines() for m in [SIZE_TEXT.search(ev + " " + d)] if m})
-    sizes_l = sorted({float(m.group(1)) for ms, ev, d in c.app.lines() for m in [SIZE_LABEL.search(ev + " " + d)] if m})
-    J.record("K29c overlay text is 34 px and labels are 28 px (read from the log: text_px / label_px)", 34.0 in sizes_t and 28.0 in sizes_l,
-             f"text sizes logged={sizes_t} label sizes logged={sizes_l} (if both empty, 1.6.44 must testhook::log_always(\"text_size\", \"text_px=34 label_px=28\"))", [J.shot("k29-text")])
+    # (c) text size, measured on the drawn box: a reply is 45 px a line at 34 px text, plus 20 px of padding.
+    heights = [i[4] for i in items(c) if i[0] == "reply"]
+    J.record("K29c reply text is drawn at 34 px (measured from the reply boxes)", bool(heights) and all((h - 20) % 45 == 0 for h in heights),
+             f"reply box heights={heights}", [J.shot("k29-text")])
     # (d) close this window: a test window is focused; Jarvis says it; the window goes, Jarvis stays
     title = "Jarvis CI close me"
     p, out = J.start_form(title, "k29-form.txt"); time.sleep(1.5)
