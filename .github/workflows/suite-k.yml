@@ -67,6 +67,28 @@ jobs:
           $wavs = @($out | Where-Object { $_ -and (Test-Path $_) })
           if ($wavs.Count -ne 2) { throw "Kokoro spoke $($wavs.Count) of 2 lines" }
           foreach ($w in $wavs) { "$w $((Get-Item $w).Length) bytes"; if ((Get-Item $w).Length -lt 20000) { throw "Kokoro line too short" } }
+      # 1.6.46: natural voices (Supertonic) and the quick speech reader (Parakeet), both in jarvis-tts.exe; models are downloaded once by Jarvis
+      - name: Natural voice check
+        if: hashFiles('tts/Cargo.toml') != ''
+        run: |
+          $n = 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11'
+          curl.exe -sSL --retry 3 -o C:\s.part "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$n.tar.bz2"
+          tar -xjf C:\s.part -C C:\kk
+          $out = @("Good evening, sir.", "At 7am tomorrow Bondi is dry, about 23 degrees.") | & C:\tt\release\jarvis-tts.exe --supertonic C:\kk\$n --speaker 6 --output_dir C:\ktest 2> C:\ktest\err2.txt
+          Get-Content C:\ktest\err2.txt | Select-String 'jarvis-tts'
+          if (@($out | Where-Object { $_ -and (Test-Path $_) }).Count -ne 2) { throw "natural voice did not speak both lines" }
+      - uses: actions/cache@v4
+        with: { path: 'C:\reader', key: reader-parakeet-unified-1 }
+      - name: Quick reader model
+        run: |
+          $n = 'sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming'
+          if (-not (Test-Path C:\reader\$n\joiner.int8.onnx)) {
+            New-Item -ItemType Directory -Force C:\reader | Out-Null
+            curl.exe -sSL --retry 3 -o C:\reader.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$n.tar.bz2"
+            tar -xjf C:\reader.tar.bz2 -C C:\reader
+          }
+          if (-not (Test-Path C:\reader\$n\joiner.int8.onnx)) { throw "quick reader model did not unpack" }
+          Add-Content $env:GITHUB_ENV "JARVIS_READER_DIR=C:\reader\$n"
       - name: Assemble the zip folder
         run: |
           Copy-Item C:\t\release\jarvis.exe dist\Jarvis\jarvis.exe
@@ -100,6 +122,10 @@ jobs:
           Invoke-Jarvis 'transcribe','dismissed.wav','--expect-dismiss'
           Invoke-Jarvis 'transcribe','close.wav','--expect','close'
           Invoke-Jarvis 'transcribe','claude.wav','--expect','claude'
+          if (Test-Path tts\Cargo.toml) {
+            Invoke-Jarvis 'transcribe','close.wav','--quick','--expect','close'
+            Invoke-Jarvis 'transcribe','dismissed.wav','--quick','--expect-dismiss'
+          }
       - run: Compress-Archive -Path dist\Jarvis -DestinationPath Jarvis-windows.zip
       - name: Sizes
         run: |
@@ -161,6 +187,20 @@ jobs:
       - if: steps.want.outputs.run == '1'
         name: Unpack
         run: Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+      - if: steps.want.outputs.run == '1'
+        uses: actions/cache/restore@v4
+        with: { path: 'C:\reader', key: reader-parakeet-unified-1 }
+      - if: steps.want.outputs.run == '1'
+        name: Quick reader model
+        run: |
+          $n = 'sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming'
+          if (-not (Test-Path C:\reader\$n\joiner.int8.onnx)) {
+            New-Item -ItemType Directory -Force C:\reader | Out-Null
+            curl.exe -sSL --retry 3 -o C:\reader.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$n.tar.bz2"
+            tar -xjf C:\reader.tar.bz2 -C C:\reader
+          }
+          if (-not (Test-Path C:\reader\$n\joiner.int8.onnx)) { throw "quick reader model did not unpack" }
+          Add-Content $env:GITHUB_ENV "JARVIS_READER_DIR=C:\reader\$n"
       - if: steps.want.outputs.run == '1'
         name: Hand the OIDC request details to the shim
         run: |

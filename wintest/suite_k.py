@@ -935,7 +935,8 @@ def s30(c, J):
     l, t, r, b = J.find_window(title)[1]
     x = {"name": "click", "args": {"target": {"point": {"x": round((r - 28) / (sw - 1), 4), "y": round((t + 16) / (sh - 1), 4)}}}}
     script = os.path.join(J.WORK, "k30-stub.json")
-    json.dump([{"calls": [x], "say": "x"}, {"calls": [{"name": "key", "args": {"chord": ["Alt", "F4"]}}], "say": "y"}, {"calls": [], "say": "Left it open."}], open(script, "w"))
+    # the first reply answers the warm-up turn, so the planted steps start at the second
+    json.dump([{"calls": [], "say": ""}, {"calls": [x], "say": "x"}, {"calls": [{"name": "key", "args": {"chord": ["Alt", "F4"]}}], "say": "y"}, {"calls": [], "say": "Left it open."}], open(script, "w"))
     c.env = dict(c.env, JARVIS_CLAUDE=os.path.join(J.STUB_DIR, "claude.cmd"), STUB_SCRIPT=script)
     c.restart()
     l, t, r, b = J.find_window(title)[1]; J.click((l + r) // 2, (t + b) // 2)
