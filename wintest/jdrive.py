@@ -1529,7 +1529,12 @@ def suite_k():
     _k.run(sys.modules[__name__])
 
 
-SUITES = {"k": suite_k, "ui": suite_ui, "voice": suite_voice, "gate": suite_gate, "parity": suite_parity, "pointer": suite_pointer, "real": suite_real}
+def suite_v():
+    import suite_v as _v   # Suite V: speech and noise, stub brain, one scenario per job (V_SCEN=101..111)
+    _v.run(sys.modules[__name__])
+
+
+SUITES = {"v": suite_v, "k": suite_k, "ui": suite_ui, "voice": suite_voice, "gate": suite_gate, "parity": suite_parity, "pointer": suite_pointer, "real": suite_real}
 if __name__ == "__main__":
     if SUITE == "measure":
         import measure

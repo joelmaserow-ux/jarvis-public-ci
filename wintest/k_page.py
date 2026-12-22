@@ -3,9 +3,9 @@ import glob, json, os, sys
 root, label = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "")
 print(f"# Suite K results {label}\n")
 rows, times = [], []
-for d in sorted([p for p in glob.glob(os.path.join(root, "k-*")) if os.path.isdir(p)], key=lambda p: int(p.rsplit("-", 1)[1])):
+for d in sorted([p for p in glob.glob(os.path.join(root, "[kv]-*")) if os.path.isdir(p)], key=lambda p: int(p.rsplit("-", 1)[1])):
     n = d.rsplit("-", 1)[1]
-    for f in glob.glob(os.path.join(d, "results-k.json")):
+    for f in glob.glob(os.path.join(d, "results-[kv].json")):
         for r in json.load(open(f)):
             rows.append((n, "PASS" if r["pass"] else "FAIL", r["test"], (r.get("detail") or "")[:200].replace("|", "/").replace("\n", " "), ", ".join(r.get("shots", []))))
     for f in glob.glob(os.path.join(d, "k*-timings.json")):
