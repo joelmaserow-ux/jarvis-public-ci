@@ -1,0 +1,17 @@
+[package]
+name = "jarvis-tts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Jarvis voice helper: Kokoro (sherpa-onnx) kept loaded; one text line in, one WAV path out (same pipe protocol as piper.exe)"
+
+# Its own build (own C runtime: sherpa-onnx's Windows static libs are /MT, jarvis.exe is /MD).
+[workspace]
+
+[dependencies]
+sherpa-onnx = "=2.0.4"
+
+[profile.release]
+opt-level = 3
+strip = true
