@@ -27,12 +27,17 @@ impl Renderer {
         label(self, &mut p, menu::SECTION_SPEED_Y, "How fast Jarvis moves and types");
         label(self, &mut p, menu::SECTION_MODEL_Y, "Model speed");
         label(self, &mut p, menu::SECTION_INSTRUCTIONS_Y, "Your instructions (sent with every task)");
+        label(self, &mut p, menu::SECTION_FOLLOW_Y, crate::ui_copy::FOLLOW_ME_LABEL);
         let s = &view.settings;
         for (hit, rect) in menu::settings_controls() {
             let (text, selected) = match hit {
                 menu::SettingsHit::Shortcut(sc) => (sc.label(), s.shortcut() == sc),
                 menu::SettingsHit::Speed(sp) => (sp.label(), s.action_speed() == sp),
                 menu::SettingsHit::Model(m) => (m.label(), s.model_speed() == m),
+                menu::SettingsHit::FollowMe(on) => (
+                    if on { crate::ui_copy::FOLLOW_ME_ON } else { crate::ui_copy::FOLLOW_ME_OFF },
+                    s.follow_me() == on,
+                ),
                 _ => continue,
             };
             if let Some(path) = rounded(rect, 10.0) {
@@ -72,7 +77,7 @@ impl Renderer {
             }
         }
         // The facts (the hotkey line moves into the note when Windows refuses it).
-        let rows = menu::settings_rows(info, listening, s.shortcut());
+        let rows = menu::settings_rows(info, listening, view.active);
         let facts: Vec<_> = rows.iter().skip(1).collect();
         if let Some(card) = rounded(Rect { x: 20, y: menu::INFO_Y, width: w - 40, height: 26 * facts.len() as u32 + 16 }, 10.0) {
             fill(&mut p, &card, S_CARD);
