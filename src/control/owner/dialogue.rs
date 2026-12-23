@@ -55,9 +55,32 @@ pub(super) struct Dialogue {
     pub deadline: Instant,
     pub input: mpsc::Sender<BrainInput>,
     _cancel: tokio_util::sync::DropGuard,
+    /// 1.5.7 item 8: shared with the job that runs the steps (see control/batch.rs).
+    pub batch: Arc<batch::Batch>,
 }
 
 impl Dialogue {
+    /// Tell the running job how many steps of this reply wait behind it.
+    fn sync_batch(&self) {
+        let queued = self
+            .deferred
+            .iter()
+            .filter(|step| matches!(step, BrainStep::Event(BrainEvent::Update { update, .. }) if batch::is_step(update)))
+            .count();
+        self.batch.set_queued(queued);
+    }
+
+    /// Called the moment an event arrives (before it may be put in the queue): a step means the reply is open, the
+    /// empty-text marker means its list of calls has closed.
+    fn note_arrival(&self, event: &BrainEvent) {
+        match event {
+            BrainEvent::Update { update, .. } if batch::is_step(update) => self.batch.step_arrived(),
+            BrainEvent::TextDelta(text) if text.is_empty() => self.batch.reply_closed(),
+            BrainEvent::Finished | BrainEvent::Interrupted => self.batch.reply_closed(),
+            _ => {}
+        }
+    }
+
     fn bind_turn(&self, envelope: &mut Envelope, status: &ControlStatus) {
         // The stream keeps its opening Ctx across interruptions. Rebind only
         // that stream's updates, retaining any explicit frame/scene checks.
@@ -145,7 +168,9 @@ impl Dialogue {
                     if !tokio::task::coop::has_budget_remaining() {
                         continue;
                     }
-                    return Ok(self.deferred.pop_front().unwrap());
+                    let step = self.deferred.pop_front().unwrap();
+                    self.sync_batch();
+                    return Ok(step);
                 }
                 else => return std::future::pending().await,
             };
@@ -155,6 +180,7 @@ impl Dialogue {
                 return Ok(BrainStep::Event(BrainEvent::Finished));
             };
             let event = event.map_err(|error| error.to_string())?;
+            self.note_arrival(&event);
             match &event {
                 BrainEvent::Interrupted => {}
                 BrainEvent::Update {
@@ -164,6 +190,7 @@ impl Dialogue {
                     // A withdrawal for a queued call must not reach barge_in:
                     // the active job, playback, review and siblings are unrelated.
                     if self.prune(envelope, reason == Update::LIVE_TOOL_CANCELLED) {
+                        self.sync_batch();
                         // Finished can precede the last job's result. Once that job
                         // drains, this withdrawal can be the last event of the turn.
                         if !busy && self.finishing && self.idle() {
@@ -188,6 +215,7 @@ impl Dialogue {
                     };
                     if defer {
                         self.defer(event)?;
+                        self.sync_batch();
                         continue;
                     }
                 }
@@ -257,14 +285,20 @@ impl Owner {
             .capture
             .then(|| instant::parse(&text))
             .flatten();
-        let error = if matches!(self.status.state, Terminated | Paused | Reviewing)
-            && self.hold_until.is_none()
+        // Skydive parity #1 (FOUNDER-RULE Joel 18 Dec 2026 9:51am): new words while a brain task runs, shows a
+        // confirm prompt or is paused for the user's mouse join THAT task at its next step. Only Stop, pause or
+        // dismiss ends it.
+        let joins = !self.instant_turn
+            && self.dialogue.as_mut().is_some_and(|b| !b.eof && !b.input.is_closed() && !b.finished_now())
+            && joins_task(self.status.state, instant.as_ref(), &text);
+        let error = if matches!(self.status.state, Terminated | Paused)
+            || (self.status.state == Reviewing && !joins)
         {
             Some(ControlError::Blocked(self.status.state))
         } else if text.trim().is_empty() {
             Some(ControlError::InvalidRequest("Empty command".into()))
         } else {
-            instant.as_ref().and_then(|update| self.input_error(update))
+            instant.as_ref().filter(|_| !joins).and_then(|update| self.input_error(update))
         };
         if let Some(error) = error {
             if let Some(reply) = reply {
@@ -272,21 +306,12 @@ impl Owner {
             }
             return;
         }
-        // Skydive parity #1 (FOUNDER-RULE Joel 18 Dec 2026 9:51am): new words while a brain task runs or is
-        // paused for the user's mouse join THAT task at its next step. Only Stop, pause or dismiss ends it.
-        // Jarvis 1.2.0 (FOUNDER-RULE Joel 18 Dec 2026 9:26pm: adding to a running job must never stop it): a reflex
-        // such as "go to X on Instagram" said while Claude works joins that task like any other words.
-        let reflex_joins = matches!(&instant, Some(Update::SemanticAction { intent, .. }) if intent == "open_url")
-            && instant::reflex_url(&text).is_some();
-        if (instant.is_none() || reflex_joins)
-            && !self.instant_turn
-            && instant::browser_chord(&text).is_none()
-            && (self.status.state == Running || self.hold_until.is_some())
-            && let Some(brain) = self.dialogue.as_mut()
-            && !brain.eof
-            && !brain.input.is_closed()
-            && !brain.finished_now()
-        {
+        if joins && let Some(brain) = self.dialogue.as_mut() {
+            // Kept with the task, so Resume after a pause still knows what was added.
+            if let Some(task) = self.task_text.as_mut() {
+                task.push_str("\nWhile you worked the person added: ");
+                task.push_str(&text);
+            }
             brain.pending_feedback.push_back(BrainInput::Text(text));
             brain.flush_input();
             // New words from the user: an action repeated after them is not a loop.
@@ -311,6 +336,12 @@ impl Owner {
             self.listen();
         }
         let Some(update) = instant else {
+            self.task_text = Some(self.resuming.take().unwrap_or_else(|| text.clone()));
+            // Follow me OFF (Jarvis 1.5.1): tell Claude to use its own browser window and leave the screen alone.
+            let text = match crate::browser::mode_note() {
+                Some(note) => format!("{note}\n\n{text}"),
+                None => text,
+            };
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
@@ -344,7 +375,7 @@ impl Owner {
         self.active_command = None;
         self.job = Some(Box::pin(async move {
             let result = async {
-                work.wait(work.overlay.present(scene)).await?;
+                super::slow_step("show it", work.wait(work.overlay.present(scene))).await?;
                 // Jarvis 1.2.0 (Joel 18 Dec 2026 9:20pm yes): the person sees "On it" the instant a task starts,
                 // before the screenshot and before Claude answers. Claude's own sentence replaces it.
                 let _ = work.overlay.reply("On it…".into()).await;
@@ -378,6 +409,8 @@ impl Owner {
                 scene_revision: self.status.scene_revision,
             });
         }
+        self.batch.reset();
+        self.abort_batch = false;
         let ctx = self.stream_context();
         let cancel = ctx.cancellation_token.clone().drop_guard();
         let deadline = Instant::now() + self.config.model_timeout;
@@ -396,6 +429,7 @@ impl Owner {
             opening_generation: self.status.generation_id,
             _cancel: cancel,
             deadline,
+            batch: self.batch.clone(),
         });
     }
 
@@ -461,6 +495,17 @@ impl Owner {
     ) {
         if let Ok(ResultMsg::Executed { timings, .. }) = &mut result {
             timings.queued = reply.queued;
+        }
+        // 1.5.7 item 8: a brain step that fails stops the rest of its reply; its screenshot must be a real one.
+        let batching = crate::desktop::stream::batch_enabled();
+        let ends_batch = batching && reply.command_id.is_some() && batch::stops_batch(&result);
+        if ends_batch {
+            self.abort_batch = true;
+            if self.frame_stale {
+                // No fresh capture is possible from here: better no screenshot than the old one passed off as new.
+                self.last = None;
+                self.frame_stale = false;
+            }
         }
         if let (Some(command_id), Some(brain)) = (reply.command_id, &mut self.dialogue)
             && !brain.eof
@@ -558,6 +603,19 @@ impl Owner {
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
                 .then(|| envelope.command_id.clone());
+                // 1.5.7 item 8: an earlier step of this reply failed: answer this one "not done" in order, run nothing.
+                if self.abort_batch
+                    && command_id.is_some()
+                    && !matches!(update, Update::Ready(Action::Stop))
+                    && crate::desktop::stream::batch_enabled()
+                {
+                    crate::testhook::log_always("batch_step_skipped", "");
+                    self.respond(
+                        Destination { command_id, ..Destination::default() },
+                        Ok(ResultMsg::Failed(batch::SKIPPED.into())),
+                    );
+                    return;
+                }
                 self.submit(
                     envelope,
                     update,
@@ -586,6 +644,8 @@ impl Owner {
             }
             BrainEvent::Finished => self.dialogue.as_mut().unwrap().finishing = true,
             BrainEvent::Interrupted => self.barge_in().await,
+            // The empty text is the end-of-reply marker (1.5.7): the steps of that reply have all been handled.
+            BrainEvent::TextDelta(text) if text.is_empty() => self.abort_batch = false,
             BrainEvent::TextDelta(text) => {
                 let _ = self.events.send(SessionEvent::Text(text));
             }
@@ -631,6 +691,7 @@ impl Owner {
             // The recognizer owns the next utterance, even as the old turn ends.
             let microphone = self.speech.take();
             self.retire_generation();
+            self.task_text = None;
             self.speech = microphone;
         } else if self.instant_turn {
             self.status.generation_id += 1;
@@ -828,5 +889,91 @@ impl SpeechOnset {
             }
         }
         None
+    }
+}
+
+/// Whether new words join the running task instead of ending it. During a confirm prompt nothing else can run,
+/// so everything joins; while running, an "open ..." reflex joins like any other words (Jarvis 1.2.0, FOUNDER-RULE
+/// Joel 18 Dec 2026 9:26pm: adding to a running job must never stop it).
+fn joins_task(state: SessionState, instant: Option<&Update>, text: &str) -> bool {
+    let opens = matches!(instant, Some(Update::SemanticAction { intent, .. })
+        if intent == "launch_app" || (intent == "open_url" && instant::reflex_url(text).is_some()));
+    match state {
+        Reviewing => true,
+        Running => (instant.is_none() || opens) && instant::browser_chord(text).is_none(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn add_ons_join_during_a_confirm_prompt_and_an_app_reflex_joins_a_running_task() {
+        let app = Update::SemanticAction { intent: "launch_app".into(), target: "WhatsApp".into(), expected_effect: String::new() };
+        assert!(joins_task(Reviewing, None, "and then scroll down"));
+        assert!(joins_task(Running, Some(&app), "will you open WhatsApp"));
+        assert!(joins_task(Running, None, "also check the weather"));
+        assert!(!joins_task(Ready, None, "also check the weather"));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn dialogue() -> Dialogue {
+        let (input, _rx) = mpsc::channel(8);
+        Dialogue {
+            events: stream::pending::<Result<BrainEvent, ModelError>>().boxed().fuse().peekable(),
+            deferred: VecDeque::new(),
+            pending_feedback: VecDeque::new(),
+            pending_audio: VecDeque::new(),
+            finishing: false,
+            eof: false,
+            opening_generation: 1,
+            deadline: Instant::now(),
+            input,
+            _cancel: CancellationToken::new().drop_guard(),
+            batch: Arc::default(),
+        }
+    }
+
+    fn event(update: Update) -> BrainEvent {
+        BrainEvent::Update {
+            envelope: Envelope {
+                session_id: "s".into(),
+                generation_id: 1,
+                seq: 1,
+                command_id: "c".into(),
+                observation_id: Some(1),
+                scene_revision: 0,
+            },
+            update,
+        }
+    }
+
+    #[test]
+    fn queued_steps_and_the_end_of_the_calls_are_told_to_the_running_job() {
+        let mut d = dialogue();
+        let key = || event(Update::Ready(Action::Key { chord: vec!["Enter".into()] }));
+        // A step arrives: the reply is open. Queued behind a running job: counted.
+        d.note_arrival(&key());
+        assert!(d.batch.is_open());
+        d.defer(key()).unwrap();
+        d.defer(event(Update::Ready(Action::Stop))).unwrap();
+        d.sync_batch();
+        assert_eq!(d.batch.queued(), 1, "only real steps count, not a stop");
+        d.deferred.pop_front();
+        d.sync_batch();
+        assert_eq!(d.batch.queued(), 0);
+        // The empty text is the end-of-calls marker: nothing more is coming.
+        d.note_arrival(&BrainEvent::TextDelta(String::new()));
+        assert!(!d.batch.is_open());
+        // Words are not a marker.
+        d.note_arrival(&key());
+        d.note_arrival(&BrainEvent::TextDelta("hello".into()));
+        assert!(d.batch.is_open());
     }
 }

@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
     hud_top_offset: u32,
 
+    /// 1.6.16: start asleep (hidden) until Ctrl+Shift+Space; what the Windows login start uses.
+    #[arg(long, global = true, hide = true)]
+    background: bool,
+
     /// Without a subcommand, Jarvis starts the voice pill (what a double-click does).
     #[command(subcommand)]
     command: Option<Command>,
@@ -67,6 +71,9 @@ enum Command {
         /// ggml model file. Defaults to the one next to the exe.
         #[arg(long)]
         model: Option<PathBuf>,
+        /// 1.6.46: read it with the quick reader (Parakeet) instead of the accurate model.
+        #[arg(long)]
+        quick: bool,
         /// Fail unless the transcript contains this text (case and punctuation ignored).
         #[arg(long)]
         expect: Option<String>,
@@ -117,7 +124,12 @@ impl Cli {
 struct Session {
     control: ControlHandle,
     overlay: Arc<dyn Overlay>,
+    /// Taken before the control owner subscribes, so shortcut presses made during start-up reach the voice app.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    overlay_events: OverlayEvents,
 }
+
+type OverlayEvents = futures::stream::BoxStream<'static, Result<overlay::OverlayEvent, overlay::OverlayError>>;
 
 async fn session(
     desktop: Arc<dyn DesktopBackend>,
@@ -137,9 +149,11 @@ async fn session(
         } else {
             None
         };
+    // The first subscriber gets the presses kept from before anyone listened.
+    let overlay_events = overlay.events();
     let control =
         control::start_control(Default::default(), desktop, overlay.clone(), audio, models).await?;
-    Ok(Session { control, overlay })
+    Ok(Session { control, overlay, overlay_events })
 }
 
 /// `jarvis transcribe`: one WAV file through the same whisper engine the pill uses.
@@ -147,6 +161,7 @@ async fn session(
 fn transcribe(
     wav: PathBuf,
     model: Option<PathBuf>,
+    quick: bool,
     expect: Option<String>,
     expect_dismiss: bool,
 ) -> Result<(), Error> {
@@ -156,7 +171,7 @@ fn transcribe(
         .or_else(|| model::find_model(exe.parent()?, None, |p| p.is_file()))
         .ok_or("no speech model found next to jarvis.exe")?;
     let samples = wavfile::parse_16k_mono(&std::fs::read(&wav)?)?;
-    let text = jarvis::voice::engine::transcribe_samples(&model, &samples)?;
+    let text = if quick { jarvis::voice::engine::quick_samples(&model, &samples)? } else { jarvis::voice::engine::transcribe_samples(&model, &samples)? };
     println!("{text}");
     if let Some(expect) = expect
         && !phrase::norm(&text).contains(&phrase::norm(&expect))
@@ -170,7 +185,7 @@ fn transcribe(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn transcribe(_: PathBuf, _: Option<PathBuf>, _: Option<String>, _: bool) -> Result<(), Error> {
+fn transcribe(_: PathBuf, _: Option<PathBuf>, _: bool, _: Option<String>, _: bool) -> Result<(), Error> {
     Err("Local speech is Windows only".into())
 }
 
@@ -179,8 +194,8 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     if let Command::Doctor { json } = command {
         return doctor::run(cli.routes(), json, cli.hud_top_offset).await;
     }
-    if let Command::Transcribe { wav, model, expect, expect_dismiss } = command {
-        return transcribe(wav, model, expect, expect_dismiss);
+    if let Command::Transcribe { wav, model, quick, expect, expect_dismiss } = command {
+        return transcribe(wav, model, quick, expect, expect_dismiss);
     }
     if let Command::UpdateWatch { pid, version, dir } = command {
         return Ok(selfupdate::watch(pid, &version, &dir)?);
@@ -198,6 +213,12 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     let models = routing::build_models(&config)?;
     let desktop = desktop::platform_desktop()?;
     let hud_top_offset = cli.hud_top_offset;
+    // 1.6.16: a login start (--background), or an update while asleep, starts hidden; the pill never flashes up.
+    let background = cli.background || std::env::var_os(selfupdate::START_ASLEEP_ENV).is_some();
+    #[cfg(target_os = "windows")]
+    if background {
+        jarvis::overlay::START_ASLEEP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     match cli.command.take().unwrap() {
         Command::Run {
             prompt,
@@ -209,17 +230,18 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             }
             #[cfg(target_os = "windows")]
             let voice_desktop = desktop.clone();
-            let Session { control, overlay } =
+            let Session { control, overlay, overlay_events } =
                 session(desktop, models, headless, !text_only, hud_top_offset).await?;
             #[cfg(target_os = "windows")]
             let result = if !text_only && !headless {
-                voice_app::run(&control, voice_app::VoiceApp::new(overlay, voice_desktop)?, prompt).await
+                voice_app::run(&control, voice_app::VoiceApp::new(overlay, voice_desktop)?, overlay_events, prompt, background).await
             } else {
+                drop(overlay_events);
                 interactive::run(&control, prompt).await
             };
             #[cfg(not(target_os = "windows"))]
             let result = {
-                let _ = overlay;
+                let _ = (overlay, overlay_events, background);
                 interactive::run(&control, prompt).await
             };
             control.stop().await?;
@@ -284,6 +306,10 @@ fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
     attach_parent_console();
     let cli = Cli::parse();
+    // 1.5.6: the real program waits for the screen to settle after an action; library tests keep the plain capture.
+    jarvis::desktop::stream::enable_settle();
+    jarvis::desktop::stream::enable_batch();
+    jarvis::desktop::capture_thread::enable();
     // Joel 18 Dec 2026: a second copy (run.cmd started again) could not get Ctrl+Space and sat on top of the
     // first. One pill only: the newest start closes every other copy and takes over.
     #[cfg(target_os = "windows")]
@@ -381,5 +407,16 @@ mod single_instance {
             CloseHandle(snap);
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod start_up_tests {
+    /// The overlay keeps early shortcut presses for its first subscriber only, so the app's stream is taken first.
+    #[test]
+    fn the_app_subscribes_to_the_overlay_before_the_control_owner() {
+        let source = include_str!("main.rs");
+        let app = source.find("overlay.events()").expect("the app's subscription");
+        assert!(app < source.find("control::start_control").expect("the owner"));
     }
 }

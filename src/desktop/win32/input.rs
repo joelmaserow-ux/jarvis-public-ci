@@ -246,13 +246,61 @@ pub(super) fn key(key: &str, pressed: bool) -> Result<(), DesktopError> {
     }
     if pressed {
         crate::overlay::pointerfx::note(crate::overlay::pointerfx::Fx::Key);
+        if vk == VK_ESCAPE {
+            crate::overlay::note_self_escape();
+        }
     }
     send(&[keyboard(vk, code as u16 & 0xff, flags)])
 }
 
 pub(super) fn type_char(ch: char) -> Result<(), DesktopError> {
+    // 1.6.49 (Suite T 217, 220, 229): a typed line break or tab is the real key; sent as a character, apps drop it.
+    // In a chat window Enter SENDS, so the break there is Shift+Enter. Consoles are left as they were.
+    match ch {
+        '\r' => return Ok(()),
+        '\t' => return key("tab", true).and_then(|()| key("tab", false)),
+        '\n' => match front_window() {
+            Front::Console => {}
+            Front::Chat => {
+                key("shift", true)?;
+                let done = key("enter", true).and_then(|()| key("enter", false));
+                key("shift", false)?;
+                return done;
+            }
+            Front::Other => return key("enter", true).and_then(|()| key("enter", false)),
+        },
+        _ => {}
+    }
     crate::overlay::pointerfx::note(crate::overlay::pointerfx::Fx::Key);
     send(unicode_pairs(ch, &mut [INPUT::default(); 4]))
+}
+
+enum Front {
+    Console,
+    Chat,
+    Other,
+}
+
+fn front_window() -> Front {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowTextW};
+    let mut title = [0u16; 512];
+    let mut class = [0u16; 256];
+    let (t, c) = unsafe {
+        let window = GetForegroundWindow();
+        (GetWindowTextW(window, title.as_mut_ptr(), 512), GetClassNameW(window, class.as_mut_ptr(), 256))
+    };
+    let title = String::from_utf16_lossy(&title[..t.max(0) as usize]).to_lowercase();
+    let class = String::from_utf16_lossy(&class[..c.max(0) as usize]);
+    if class == "ConsoleWindowClass" || class == "CASCADIA_HOSTING_WINDOW_CLASS" {
+        Front::Console
+    } else if ["discord", "slack", "whatsapp", "messenger", "teams", "telegram", "signal", "chatgpt", "claude", "instagram", "linkedin", "facebook"]
+        .iter()
+        .any(|app| title.contains(app))
+    {
+        Front::Chat
+    } else {
+        Front::Other
+    }
 }
 
 fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {

@@ -1,10 +1,23 @@
+pub mod assist;
 pub mod audio;
+pub mod chime;
+pub mod clip;
+pub mod correct;
+pub mod reply;
+pub mod resume;
+pub mod schedule;
+pub mod speech;
+pub mod history;
+pub mod learn;
+pub mod browser;
 pub mod commands;
 pub mod control;
 pub mod desktop;
+pub mod files;
 pub mod models;
 pub mod overlay;
 pub mod settings;
+pub mod showme;
 pub mod testhook;
 #[rustfmt::skip]
 pub mod ui_copy;

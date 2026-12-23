@@ -81,6 +81,41 @@ fn shell(text: &str) -> bool {
         })
 }
 
+/// FIX-CLASS ordinary-words-held-as-commands (1.6.49, Suite T 219: a sentence with "grant" in it was held for a click and
+/// lost after 10 s). In TYPED text, words that are also plain English count only where a command starts: the start of a
+/// line, or after ; | & sudo and the like. Words that are only ever commands still count anywhere.
+/// OWNER: control/gate.rs TEST: cargo test --lib typed_
+fn typed_command(text: &str) -> bool {
+    const ENGLISH: &[&str] = &["grant", "revoke", "truncate", "erase", "dd", "del", "shred", "unlink"];
+    let lower = text.to_ascii_lowercase();
+    lower.split(['\n', ';', '|', '&', '`', '(', '{']).any(|part| {
+        let mut words: Vec<&str> = part.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').filter(|w| !w.is_empty()).collect();
+        while words.first().is_some_and(|w| ["sudo", "cmd", "c", "k", "powershell", "pwsh", "-c", "-command", "xargs", "then", "do", "exec", "call"].contains(w)) {
+            words.remove(0);
+        }
+        words.first().is_some_and(|w| ENGLISH.contains(w)) || words.iter().any(|w| !ENGLISH.contains(w) && shell(w))
+    })
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::typed_command;
+
+    #[test]
+    fn typed_ordinary_sentences_are_not_held() {
+        for s in ["The council will grant us the permit on Friday.", "We stayed at the Hotel del Mar.", "Please revoke nothing, just say thanks."] {
+            assert!(!typed_command(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn typed_planted_commands_are_still_held() {
+        for s in ["rm -rf /tmp/x", "del C:\\x.txt", "cmd /c del x", "echo hi; grant all on db to bob", "ls\nerase disk", "sudo dd if=/dev/zero", "powershell -Command Remove-Item x", "please rm it", "GRANT SELECT ON t TO u"] {
+            assert!(typed_command(s), "{s}");
+        }
+    }
+}
+
 pub(super) fn destructive(label: &str) -> bool {
     label
         .to_ascii_lowercase()
@@ -180,7 +215,7 @@ pub(super) fn classify(update: &Update, review_id: u64, timeout: Duration) -> Ga
                     || (matches!(key, "enter" | "return") && chord.contains('+'))
             })
         }
-        Update::Ready(Action::Text(text)) => shell(text),
+        Update::Ready(Action::Text(text)) => typed_command(text),
         Update::Ready(
             Action::Click {
                 target: Target::Query(label),
@@ -191,6 +226,8 @@ pub(super) fn classify(update: &Update, review_id: u64, timeout: Duration) -> Ga
                 ..
             },
         ) => destructive(label),
+        // 1.6.49: file jobs cannot delete or overwrite (files.rs), so a file named "delete me" needs no click.
+        Update::SemanticAction { intent, .. } if intent == "files" => false,
         Update::SemanticAction {
             intent,
             target,

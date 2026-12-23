@@ -8,13 +8,17 @@ use crate::settings::{ActionSpeed, ModelSpeed, SHORTCUTS, SPEEDS, Settings, Shor
 pub enum MenuItem {
     ToggleListen,
     Settings,
+    FollowMe,
+    SendTest,
     Quit,
 }
 
-pub const ITEMS: [(MenuItem, &str); 3] = [
+pub const ITEMS: [(MenuItem, &str); 5] = [
     (MenuItem::ToggleListen, "Listen / pause listening"),
     (MenuItem::Settings, "Settings and log..."),
-    (MenuItem::Quit, "Quit"),
+    (MenuItem::FollowMe, "Follow me"),
+    (MenuItem::SendTest, "Send last test to Alan"),
+    (MenuItem::Quit, "Hide (Ctrl+Shift+Space wakes)"),
 ];
 
 pub const MENU_WIDTH: u32 = 244;
@@ -113,6 +117,22 @@ pub fn snap(pill: Rect, work: Rect) -> PillSpot {
     }
 }
 
+/// Where a dropped pill goes. The named top spots belong to the main screen (`dock`); a drop on any other
+/// screen stays exactly where it was put.
+pub fn drop_spot(pill: Rect, monitor: Rect, dock: Rect) -> PillSpot {
+    let (cx, cy) = (pill.x + pill.width as i32 / 2, pill.y + pill.height as i32 / 2);
+    match snap(pill, monitor) {
+        named if contains(dock, cx, cy) => named,
+        _ => PillSpot::At(pill.x, pill.y),
+    }
+}
+
+/// `place` with named spots on the main screen and dropped points anywhere on the desktop.
+pub fn place_spot(spot: PillSpot, pill: Rect, dock: Rect, workspace: Rect, top_offset: u32) -> Rect {
+    let area = if matches!(spot, PillSpot::At(..)) { workspace } else { dock };
+    place(spot, pill, area, top_offset)
+}
+
 /// Top-left corner of a pill of this size at `spot`, kept on screen.
 pub fn place(spot: PillSpot, pill: Rect, work: Rect, top_offset: u32) -> Rect {
     let y = work.y + top_offset as i32;
@@ -162,7 +182,7 @@ pub fn contains(r: Rect, x: i32, y: i32) -> bool {
 }
 
 /// Where the settings window opens: centred on the display.
-pub const SETTINGS_SIZE: (u32, u32) = (520, 650);
+pub const SETTINGS_SIZE: (u32, u32) = (520, 712);
 
 pub fn settings_bounds(display: Rect) -> Rect {
     // The size is fixed (the picture is drawn at exactly this size); only the position adapts.
@@ -183,6 +203,8 @@ pub enum SettingsHit {
     Shortcut(Shortcut),
     Speed(ActionSpeed),
     Model(ModelSpeed),
+    /// Follow me: true is On, false is Off.
+    FollowMe(bool),
     /// The standing instructions box: click, then type.
     Instructions,
 }
@@ -201,8 +223,9 @@ pub const SECTION_SPEED_Y: i32 = 118;
 pub const SECTION_MODEL_Y: i32 = 182;
 pub const SECTION_INSTRUCTIONS_Y: i32 = 246;
 pub const CHIP_HEIGHT: u32 = 30;
-pub const NOTE_Y: i32 = 362;
-pub const INFO_Y: i32 = 408;
+pub const SECTION_FOLLOW_Y: i32 = 362;
+pub const NOTE_Y: i32 = 424;
+pub const INFO_Y: i32 = 470;
 
 fn chips(y: i32, n: usize) -> Vec<Rect> {
     let gap = 8;
@@ -227,6 +250,9 @@ pub fn settings_controls() -> Vec<(SettingsHit, Rect)> {
         out.push((SettingsHit::Model(*m), r));
     }
     out.push((SettingsHit::Instructions, instructions_box()));
+    for (on, r) in [true, false].iter().zip(chips(SECTION_FOLLOW_Y + 24, 2)) {
+        out.push((SettingsHit::FollowMe(*on), r));
+    }
     let (close, toggle) = settings_buttons();
     out.push((SettingsHit::Close, close));
     out.push((SettingsHit::ToggleListen, toggle));
@@ -238,9 +264,11 @@ pub fn settings_hit(x: i32, y: i32) -> Option<SettingsHit> {
 }
 
 /// What the settings window shows besides the fixed facts: the saved choices and a plain note.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SettingsView {
     pub settings: Settings,
+    /// The shortcut Windows actually gave Jarvis (not the saved one when that was taken).
+    pub active: Shortcut,
     pub note: Option<String>,
     /// The instructions box has the keyboard.
     pub typing: bool,
@@ -331,7 +359,10 @@ pub fn settings_rows(info: &SettingsInfo, listening: bool, shortcut: Shortcut) -
         ),
         ("Listening", if listening { "On" } else { "Off" }.to_string()),
         ("Speech model", info.model.clone()),
-        ("Stop listening", "say \"dismiss Jarvis\" or \"you are dismissed\"".to_string()),
+        ("Stop listening", "say \"dismiss Jarvis\" or press Escape".to_string()),
+        ("Wake Jarvis", "Ctrl+Shift+Space (starts with Windows, hidden)".to_string()),
+        // 1.6.16 (Joel 20 Dec 2026: "see the version of it when I go to its settings").
+        ("Version", format!("Jarvis {}", env!("CARGO_PKG_VERSION"))),
     ]
 }
 
@@ -340,6 +371,17 @@ mod tests {
     use super::*;
 
     const WORK: Rect = Rect { x: 0, y: 0, width: 1920, height: 1040 };
+
+    #[test]
+    fn named_spots_belong_to_the_main_screen_and_other_drops_stay_put() {
+        let pill = |x, y| Rect { x, y, width: 300, height: 44 };
+        let desktop = Rect { x: 0, y: -360, width: 3840, height: 1440 };
+        let second = Rect { x: 1920, y: -360, width: 1920, height: 1040 };
+        assert_eq!(drop_spot(pill(810, 20), WORK, WORK), PillSpot::TopCentre);
+        assert_eq!(drop_spot(pill(2730, -340), second, WORK), PillSpot::At(2730, -340));
+        assert_eq!(place_spot(PillSpot::TopCentre, pill(0, 0), WORK, desktop, 18).y, 18);
+        assert_eq!(place_spot(PillSpot::At(2730, -340), pill(0, 0), WORK, desktop, 18).y, -340);
+    }
 
     #[test]
     fn a_drop_near_the_top_snaps_to_a_corner_or_centre_and_is_remembered_as_text() {
@@ -489,7 +531,7 @@ mod tests {
     #[test]
     fn every_settings_control_is_inside_the_window_clear_of_the_others_and_hit_by_its_own_point() {
         let all = settings_controls();
-        assert_eq!(all.len(), 4 + 3 + 2 + 1 + 2);
+        assert_eq!(all.len(), 4 + 3 + 2 + 1 + 2 + 2);
         for (i, (hit, r)) in all.iter().enumerate() {
             assert!(r.x >= 0 && r.y >= 0 && r.x + r.width as i32 <= SETTINGS_SIZE.0 as i32 && r.y + r.height as i32 <= SETTINGS_SIZE.1 as i32, "{hit:?}");
             assert_eq!(settings_hit(r.x + 2, r.y + 2), Some(*hit));
