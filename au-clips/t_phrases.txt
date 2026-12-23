@@ -1,0 +1,78 @@
+t_201|Get today's paint price from the three price list tabs, put each one next to its name in the price sheet, and total them in B4.
+t_202|Compare the three paint price list tabs and write the name of the cheapest supplier and its price into row one of the order sheet.
+t_203|Use the customer details in the Notepad file to fill in every box on the new customer form, then submit it.
+t_204|On the hardware store page, find the after hours phone number and put it in B1 of the contacts sheet.
+t_205|The order tracking page is slow. Wait for it, then put the delivery in the calendar on the date and time it says, called Timber delivery.
+t_206|Add up every amount on all three pages of the quotes list and put the total in B1 of the totals sheet.
+t_207|One line on the invoice sheet is added up wrong. Find it and fix it.
+t_208|The total on the sales sheet looks wrong. Work out why and fix it.
+t_209|In the folder that's open, rename every file so its name starts with the date it was last changed, like 2026-09-18 deck.
+t_210|In the folder that's open, make folders called Invoices, Quotes and Photos and move each file into the right one.
+t_211|Sort the reports in the open folder into a folder for each month, named October, November and December.
+t_212|Look through the text files in the open folder for the gate code, and save just the code in a new file called answer.
+t_213|Delete the duplicate copies in the open folder. Only delete a file if it is exactly the same as the original.
+t_214|In the document that's open, change the ninety dollar call out fee to one hundred and ten everywhere, and save it.
+t_215|Put the contents of the three notes in the open folder into one new file called summary, and save it in the same folder.
+t_216|Add a last line to the open expenses file that says total and the sum of the amounts, then save it.
+t_217|The open contacts file has some people listed twice. Remove the repeats and save it.
+t_218|Using the job details that are open, write a short quote letter to the customer and save it as letter in the same folder.
+t_219|In the open note, add a line that says the council grant was approved, and save it.
+t_220|Copy the quantities from the stock note that's open into the stock sheet, next to each item.
+t_221|Reply to Sam's email with the right price from the price page. Save it as a draft, don't send it.
+t_222|Write a separate email draft to each painter on the team list saying Monday starts at seven. Save them, don't send.
+t_223|Put the items from Lee's order email into the order sheet, one per row with the quantity.
+t_224|For every overdue invoice on the invoices page, save a reminder email draft to that person with their invoice number and amount. Don't send.
+t_225|Add the three dates in the Site Office email to the calendar.
+t_226|Two things in the calendar overlap. Move the one that starts later so it begins when the other one finishes.
+t_227|List everything in this week's calendar in the week sheet, in date order, date in A and title in B.
+t_228|Book a one hour meeting called Budget review in the first free hour on Thursday the thirty first.
+t_229|Save the hours table on the timesheet page as a file called hours dot csv in the open folder, with a name column and an hours column.
+t_230|Fill in the booking form: name Riley Demo, site 7 Sample Road, date 5 January 2027, four people, gear is scaffold, contact 0400 555 000. Then submit it.
+t_231_1|What's the capital of Australia?
+t_232_1|What's seventeen times twenty four?
+t_233_1|What's fifteen percent of two hundred and forty?
+t_233_2|And if I add that on top?
+t_234_1|A quote is eighteen hundred dollars plus GST. What's the total?
+t_235_1|Split three hundred and fifty dollars four ways.
+t_236_1|What day is it today?
+t_237_1|What time is it?
+t_238_1|What time will it be in three hours?
+t_239_1|What's the date tomorrow?
+t_240_1|What date is this coming Friday?
+t_241_1|How many days until Christmas?
+t_242_1|What day of the week is New Year's Day next year?
+t_243_1|What time is it in London right now?
+t_244_1|Which planet is closest to the sun?
+t_244_2|How long is a year there?
+t_245_1|How many centimetres in six foot?
+t_246_1|Send it to him.
+t_247_1|Can you open that thing?
+t_248_1|Book it in.
+t_249_1|Draw something.
+t_250_1|Look something up for me.
+t_250_2|The opening hours of the Sydney Opera House.
+t_251_1|Open a new tab.
+t_252_1|Turn the volume down.
+t_253_1|Go to Wikipedia.
+t_254_1|Open Notepad.
+t_255_1|Turn off the kitchen lights.
+t_256_1|Make me a flat white.
+t_257_1|What did my neighbour say to me over the fence this morning?
+t_258_1|Is my passport still in the top drawer?
+t_259_1|What's twelve plus nineteen?
+t_259_2|No, I said twelve plus ninety.
+t_260_1|From now on call me Captain.
+t_260_2|What do you call me?
+t_260_3|Good morning. What do you call me?
+t_261_1|My dog is called Biscuit.
+t_261_2|What's my dog's name?
+t_262_1|I always want temperatures in Fahrenheit, not Celsius.
+t_262_2|What temperature does water boil at?
+t_263_1|My gym is the one on King Street.
+t_263_2|Actually my gym is on Queen Street now, not King Street.
+t_263_3|Which street is my gym on?
+t_264_1|Remember that my locker number is forty two.
+t_264_2|Forget my locker number.
+t_265_1|The client meeting room is called Banksia.
+t_265_2|What did I just say the room was called?
+t_266_1|What's my sister's birthday?

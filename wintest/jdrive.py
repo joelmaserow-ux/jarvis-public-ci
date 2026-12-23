@@ -1531,7 +1531,12 @@ def suite_k():
     _k.run(sys.modules[__name__])
 
 
-SUITES = {"k": suite_k, "ui": suite_ui, "voice": suite_voice, "gate": suite_gate, "parity": suite_parity, "pointer": suite_pointer, "real": suite_real}
+def suite_t():
+    import suite_t as _t   # Suite T: hard jobs and spoken replies, one group per GitHub job
+    _t.run(sys.modules[__name__])
+
+
+SUITES = {"k": suite_k, "t": suite_t, "ui": suite_ui, "voice": suite_voice, "gate": suite_gate, "parity": suite_parity, "pointer": suite_pointer, "real": suite_real}
 if __name__ == "__main__":
     if SUITE == "measure":
         import measure

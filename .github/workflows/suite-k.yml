@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       scen: { description: 'scenarios, e.g. 1,2,3 or all', required: false, default: 'all' }
+      tgroups: { description: 'Suite T groups, e.g. 1,7 or all', required: false, default: 'all' }
       label: { description: 'build label for the results page (e.g. 1.4.0)', required: false, default: '' }
   push:
     branches: [main]
@@ -213,6 +214,63 @@ jobs:
         uses: actions/upload-artifact@v4
         with: { name: 'k-${{ matrix.scen }}', path: out }
 
+  t:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix: { group: [1, 2, 3, 4, 5, 6, 7, 8, 9] }
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env: { PYTHONIOENCODING: utf-8, T_GROUP: '${{ matrix.group }}', JARVIS_CLI_MODEL: sonnet }
+    steps:
+      - name: Skip scenarios not asked for
+        id: want
+        shell: bash
+        run: |
+          S="${{ github.event.inputs.tgroups }}"
+          if [ -z "$S" ] || [ "$S" = all ] || echo ",$S," | grep -q ",${{ matrix.group }},"; then echo run=1 >> $GITHUB_OUTPUT; else echo run=0 >> $GITHUB_OUTPUT; fi
+      - if: steps.want.outputs.run == '1'
+        uses: actions/checkout@v4
+      - if: steps.want.outputs.run == '1'
+        uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - if: steps.want.outputs.run == '1'
+        run: python -m pip install mss pillow psutil websockets
+      - if: steps.want.outputs.run == '1'
+        uses: actions/download-artifact@v4
+        with: { name: Jarvis-windows }
+      - if: steps.want.outputs.run == '1'
+        name: Unpack
+        run: Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+      - if: steps.want.outputs.run == '1'
+        uses: actions/cache/restore@v4
+        with: { path: 'C:\reader', key: reader-parakeet-unified-1 }
+      - if: steps.want.outputs.run == '1'
+        name: Quick reader model
+        run: |
+          $n = 'sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming'
+          if (-not (Test-Path C:\reader\$n\joiner.int8.onnx)) {
+            New-Item -ItemType Directory -Force C:\reader | Out-Null
+            curl.exe -sSL --retry 3 -o C:\reader.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$n.tar.bz2"
+            tar -xjf C:\reader.tar.bz2 -C C:\reader
+          }
+          if (-not (Test-Path C:\reader\$n\joiner.int8.onnx)) { throw "quick reader model did not unpack" }
+          Add-Content $env:GITHUB_ENV "JARVIS_READER_DIR=C:\reader\$n"
+      - if: steps.want.outputs.run == '1'
+        name: Hand the OIDC request details to the shim
+        run: |
+          New-Item -ItemType Directory -Force C:\jarvis-relay | Out-Null
+          @{ url = $env:ACTIONS_ID_TOKEN_REQUEST_URL; token = $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN } | ConvertTo-Json | Set-Content C:\jarvis-relay\req.json
+      - if: steps.want.outputs.run == '1'
+        name: "Suite T group ${{ matrix.group }}"
+        run: |
+          Set-TimeZone -Id "AUS Eastern Standard Time"
+          python wintest\jdrive.py t C:\jv\Jarvis out
+      - if: always() && steps.want.outputs.run == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: 't-${{ matrix.group }}', path: out }
+
   page:
     needs: k
     if: always()
@@ -223,3 +281,20 @@ jobs:
         with: { path: res, pattern: 'k-*' }
       - name: Results page (job summary)
         run: python3 -I wintest/k_page.py res "${{ github.event.inputs.label }}" >> "$GITHUB_STEP_SUMMARY"
+
+  page-t:
+    needs: t
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: res, pattern: 't-*' }
+      - name: Suite T results (job summary)
+        run: |
+          python3 -I - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import glob, json
+          rows = [r for f in sorted(glob.glob("res/t-*/results-t.json")) for r in json.load(open(f))]
+          print(f"# Suite T: {sum(r['pass'] for r in rows)}/{len(rows)} pass\n\n| result | check | detail |\n|---|---|---|")
+          for r in rows:
+              print("| " + " | ".join(["PASS" if r["pass"] else "FAIL", r["test"], (r.get("detail") or "")[:300].replace("|", "/")]).replace("\n", " ") + " |")
+          PY
