@@ -243,7 +243,9 @@ class App:
         """Queue a spoken clip on the fake microphone (it plays while listening)."""
         self.n_clips += 1
         dst = os.path.join(self.audio, f"{self.n_clips:03d}.wav")
-        shutil.copy(wav, dst)
+        # Copy aside, then rename: the app takes a .wav the moment it sees it, which crashed shutil.copy's chmod (9zqi1).
+        shutil.copyfile(wav, dst + ".part")
+        os.replace(dst + ".part", dst)
         return dst
 
     def stub_text(self):
