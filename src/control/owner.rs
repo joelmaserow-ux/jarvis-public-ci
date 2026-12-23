@@ -10,7 +10,7 @@ use crate::desktop::{InputEvent, InputKind, InputSource};
 use crate::models::{BrainEvent, BrainInput, Ctx, Output, SpeechEvent};
 use crate::overlay::{OverlayEvent, PillState, Scene, StyleChange};
 
-use super::{work::Work, *};
+use super::{batch, work::Work, *};
 use SessionState::*;
 
 mod dialogue;
@@ -20,11 +20,10 @@ use review::Pending;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
-/// FOUNDER-RULE Joel 18 Dec 2026 9:51am: "It should only stop doing a task when I tell it to stop doing the task,
-/// or pause, or dismiss it". The user's own mouse or keys PAUSE a running brain task; it carries on by itself
-/// once they have been still this long (Skydive parity #7).
-pub(super) const HOLD_QUIET: Duration = Duration::from_millis(1500);
-const HELD_NOTE: &str = "Paused: the user took the mouse or keyboard, so this step was not finished. Control is back now. Take a fresh look at the screen, then carry on with the same task.";
+/// Words sent to the brain when the person taps Resume on a paused task.
+/// Added when the pause cut a step off mid-way, so Claude never takes it as done.
+const CUT_NOTE: &str = "The pause cut off your last step before it finished: a drawing you had just sent is NOT on screen, and a click or typing may not have happened. Look, then do that step again if the task still needs it. ";
+const CONTINUE_NOTE: &str = "The person paused you and has now pressed Resume. Continue the same task from the current screen. Take a fresh look first, the screen may have changed. The task was: ";
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 
@@ -115,9 +114,23 @@ pub(super) struct Owner {
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
     shapes: Vec<OverlayShape>,
+    /// When Jarvis last added a drawing (1.5.1: "undo that" removes it).
+    drawn_at: Option<Instant>,
+    /// The screen rectangle the drawings were made on: they stay put after stop or pause wipes `last`.
+    drawn_bounds: Option<Rect>,
+    /// The drawing as it was before each recent change, newest last: what "undo that" goes back to.
+    undo: Vec<Vec<OverlayShape>>,
+    /// 1.6.25: when a show-me drawing went up; it stays until a click, Escape/close, or Jarvis clears it (no timer).
+    showme_at: Option<Instant>,
     last_escape: Option<Instant>,
-    takeover_until: Option<Instant>,
-    hold_until: Option<Instant>,
+    /// The instruction of the brain task now running, kept so a pause can be resumed (Jarvis 1.5.1).
+    task_text: Option<String>,
+    /// A paused task waiting for Resume.
+    paused_task: Option<String>,
+    /// The pause stopped a step before it finished.
+    step_cut: bool,
+    /// Set by `resume` so the continue turn keeps the original instruction as the task.
+    resuming: Option<String>,
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
     active_command: Option<String>,
@@ -131,6 +144,12 @@ pub(super) struct Owner {
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
+    /// 1.5.7 item 8: what the dialogue knows about the reply being run (queued steps, reply still open).
+    batch: Arc<batch::Batch>,
+    /// A step of the reply in flight failed: the rest of that reply is answered "not done" instead of run.
+    abort_batch: bool,
+    /// `last` is the screen from before some steps whose look was skipped (see `Work::stale`).
+    frame_stale: bool,
 }
 
 impl Owner {
@@ -162,9 +181,15 @@ impl Owner {
             audio,
             models,
             shapes: Vec::new(),
+            drawn_at: None,
+            drawn_bounds: None,
+            undo: Vec::new(),
+            showme_at: None,
             last_escape: None,
-            takeover_until: None,
-            hold_until: None,
+            task_text: None,
+            paused_task: None,
+            step_cut: false,
+            resuming: None,
             repeats: gate::RepeatGuard::default(),
             pending: None,
             active_command: None,
@@ -176,6 +201,9 @@ impl Owner {
             dialogue: None,
             speech: None,
             playback: None,
+            batch: Arc::default(),
+            abort_batch: false,
+            frame_stale: false,
         }
     }
 
@@ -195,18 +223,11 @@ impl Owner {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
             }
-            let holding = self.hold_until;
             let deadline = self
                 .pending
                 .as_ref()
                 .map(|review| review.prompt.deadline)
-                .or_else(|| {
-                    // A paused task is not charged for the user's time on the mouse.
-                    holding
-                        .is_none()
-                        .then(|| self.dialogue.as_ref().map(|brain| brain.deadline))
-                        .flatten()
-                });
+                .or_else(|| self.dialogue.as_ref().map(|brain| brain.deadline));
             let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
             let has_pending = self.pending.is_some();
             let can_request = self.job.is_none();
@@ -226,9 +247,6 @@ impl Owner {
                         ModelError::DeadlineExceeded.to_string()
                     }).await;
                 }
-                _ = async { tokio::time::sleep_until(holding.unwrap()).await }, if holding.is_some() => {
-                    self.end_hold().await;
-                }
                 Some(input) = inputs.next() => match input {
                     Ok(event) => self.input(event).await,
                     Err(_) => { let _ = self.interrupt(Terminated).await; }
@@ -246,7 +264,7 @@ impl Owner {
                     &mut self.playback,
                     &mut self.job,
                     &mut self.speech,
-                    has_pending || holding.is_some(),
+                    has_pending,
                 ), if has_work => match work {
                     TurnWork::Dialogue(event) => self.brain_event(event).await,
                     TurnWork::Playback(result) => {
@@ -266,6 +284,7 @@ impl Owner {
                             _ => None,
                         };
                         self.last = work.last;
+                        self.frame_stale = work.stale && self.last.is_some();
                         self.capture_request = work.capture_request;
                         let previous = self.status.observation_id;
                         self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
@@ -340,10 +359,41 @@ impl Owner {
             Control::Resume(reply) => {
                 let _ = reply.send(self.resume().await);
             }
+            Control::Pause(reply) => {
+                let result = if self.status.state == Running { self.interrupt(Paused).await } else { Ok(()) };
+                let _ = reply.send(result);
+            }
+            Control::ClearShowMe(why, reply) => {
+                let up = self.clear_showme(why).await;
+                let _ = reply.send(Ok(up));
+            }
+            Control::UndoDrawing(reply) => {
+                let recent = self.drawn_at.is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(120));
+                let before = if recent { self.undo.pop() } else { None };
+                let undone = before.is_some();
+                if let Some(before) = before {
+                    self.shapes = before;
+                }
+                if undone {
+                    self.status.scene_revision += 1;
+                    if self.shapes.is_empty() {
+                        self.drawn_at = None;
+                    }
+                    let _ = self.present().await.inspect_err(|error| self.report_error(error));
+                }
+                let _ = reply.send(Ok(undone));
+            }
             Control::Interrupt(envelope, update, reply) => {
                 self.submit(envelope, update, reply.into()).await;
             }
             Control::Command(text, reply) => self.command(text, Some(reply)).await,
+            Control::ReplayDone(reply) => {
+                // A replay has no brain turn to end it: the run loop's finish_if_idle moves it to Ready.
+                if self.status.state == Running && self.dialogue.is_none() {
+                    self.instant_turn = true;
+                }
+                let _ = reply.send(Ok(()));
+            }
         }
     }
 
@@ -379,69 +429,84 @@ impl Owner {
             OverlayEvent::DismissShape(index) => {
                 if index < self.shapes.len() {
                     self.shapes.remove(index);
+                    // Cleared on purpose stays cleared: "undo that" must not bring it back.
+                    self.undo.clear();
                     let _ = self.present().await.inspect_err(|error| self.report_error(error));
                 }
             }
             // Listening and Quit belong to the voice app loop, which subscribes to the same events.
             OverlayEvent::ToggleListen
+            | OverlayEvent::ShortcutKey
             | OverlayEvent::SwitchMode
             | OverlayEvent::CloseBox
-            | OverlayEvent::Quit => {}
+            | OverlayEvent::Quit
+            | OverlayEvent::Summon
+            | OverlayEvent::DismissKey
+            | OverlayEvent::RunTask(_)
+            | OverlayEvent::MicMute => {}
         }
+    }
+
+    /// FOUNDER-RULE Joel 19 Dec 2026: "When I move my mouse I don't want it to just stop working."
+    /// Physical mouse and keyboard input NEVER pauses or cancels a task. The only input gestures that act are
+    /// the double Escape (stop) and a single Escape while a confirm prompt is showing (back out of the prompt).
+    /// 1.6.25: take down a show-me drawing. True when one was up.
+    async fn clear_showme(&mut self, why: &'static str) -> bool {
+        let up = self.showme_at.is_some() && !self.shapes.is_empty();
+        if up {
+            self.shapes.clear();
+            self.undo.clear();
+            self.drawn_at = None;
+            self.status.scene_revision += 1;
+            crate::testhook::log_always("showme_clear", why);
+            let _ = self.present().await.inspect_err(|error| self.report_error(error));
+        }
+        self.showme_at = None;
+        crate::showme::set_drawn(false);
+        up
     }
 
     async fn input(&mut self, event: InputEvent) {
         if event.source == InputSource::Synthetic {
             return;
         }
-        // Physical events can queue while a local speech interruption drains.
-        let holding = self.hold_until.is_some();
-        let running = self.status.state == Running
-            || holding
-            || (self.status.state == Listening
-                && self.takeover_until.is_some_and(|until| event.at <= until));
-        let takeover = match event.kind {
-            // Esc in the text box belongs to the text box, not to the stop gesture.
-            InputKind::Key { key, pressed: true }
-                if (key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"))
-                    && self.status.state != Editing =>
-            {
-                if self
-                    .last_escape
-                    .replace(event.at)
-                    .and_then(|last| event.at.checked_duration_since(last))
-                    .is_some_and(|gap| gap <= self.config.double_escape_window)
+        // 1.6.25 (A2279): a show-me drawing stays until the person clicks or presses Escape (or closes Jarvis / Jarvis
+        // clears it). FOUNDER-RULE Joel 21 Dec 2026 11:01am: "I do not want it to disappear automatically without me
+        // telling it to or me making it disappear". Jarvis's own clicks are Synthetic and never count.
+        if self.showme_at.is_some() {
+            let why = match &event.kind {
+                InputKind::Button { pressed: true, .. } => Some("click"),
+                InputKind::Key { key, pressed: true }
+                    if (key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc")) && self.status.state != Editing =>
                 {
-                    self.last_escape = None;
-                    let _ = self.interrupt(Terminated).await;
-                    return;
+                    Some("escape")
                 }
-                self.status.state == Reviewing
+                _ => None,
+            };
+            if let Some(why) = why {
+                self.clear_showme(why).await;
             }
-            InputKind::Key { pressed, .. } => pressed,
-            // While reviewing, the user owns the pointer and must reach the Pill.
-            InputKind::Motion { dx, dy } => running && dx.hypot(dy) > self.config.deadband_px,
-            InputKind::Button {
-                pressed,
-                on_overlay,
-                ..
-            } => pressed && !on_overlay,
-            InputKind::Scroll { delta } => delta != 0,
+        }
+        let InputKind::Key { key, pressed: true } = event.kind else {
+            return;
         };
-        if takeover && holding {
-            // Still busy: keep the task paused until they stop.
-            self.hold_until = Some(Instant::now() + HOLD_QUIET);
-            return;
-        }
-        if takeover
-            && self.status.state == Running
-            && self.pending.is_none()
-            && self.dialogue.is_some()
+        // Esc in the text box belongs to the text box, not to the stop gesture.
+        if !(key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"))
+            || self.status.state == Editing
         {
-            self.hold().await;
             return;
         }
-        if takeover && (running || self.status.state == Reviewing) {
+        if self
+            .last_escape
+            .replace(event.at)
+            .and_then(|last| event.at.checked_duration_since(last))
+            .is_some_and(|gap| gap <= self.config.double_escape_window)
+        {
+            self.last_escape = None;
+            let _ = self.interrupt(Terminated).await;
+            return;
+        }
+        if self.status.state == Reviewing {
             let _ = self.interrupt(Paused).await;
         }
     }
@@ -453,72 +518,25 @@ impl Owner {
         self.interrupt(Editing).await
     }
 
-    /// Pause a running brain task for the user's own mouse or keys, keeping the task (Skydive parity #7).
-    async fn hold(&mut self) {
-        self.hold_until = Some(Instant::now() + HOLD_QUIET);
-        // Cancel only the in-flight step; the brain stream has its own token and stays open.
-        self.token.cancel();
-        self.token = CancellationToken::new();
-        self.active_command = None;
-        let drained = match self.job.take() {
-            Some(job) => Some(job.await),
-            None => None,
-        };
-        if let Err(error) = self.desktop.release_all_inputs().await {
-            self.report_error(error);
-        }
-        self.own_frames.clear();
-        self.brain_step_from = None;
-        if let Some((work, completion)) = drained {
-            self.last = work.last;
-            self.capture_request = work.capture_request;
-            self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
-            let note = self.nack(HELD_NOTE);
-            match completion {
-                Completion::Proposed(reply, _)
-                | Completion::Rechecked(reply, _)
-                | Completion::Submitted(reply, _)
-                | Completion::Annotated(reply, _, _) => self.respond(reply, Ok(note)),
-                Completion::Prompt(reply, _) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(ModelError::Cancelled.into()));
-                    }
-                }
-                Completion::Observed(reply, _) => {
-                    let _ = reply.send(Err(ModelError::Cancelled.into()));
-                }
-            }
-        }
-        self.status.state = Paused;
-        let _ = self.present().await.inspect_err(|error| self.report_error(error));
-    }
-
-    async fn end_hold(&mut self) {
-        self.hold_until = None;
-        if self.status.state != Paused || self.dialogue.is_none() {
-            return;
-        }
-        self.status.state = Running;
-        let timeout = self.config.model_timeout;
-        if let Some(brain) = self.dialogue.as_mut() {
-            brain.deadline = Instant::now() + timeout;
-        }
-        let _ = self.present().await.inspect_err(|error| self.report_error(error));
-    }
-
     async fn resume(&mut self) -> Result<(), ControlError> {
-        if self.hold_until.is_some() {
-            self.end_hold().await;
-            return Ok(());
-        }
         if self.status.state == Reviewing {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
             self.last_escape = None;
+            let task = self.paused_task.take();
+            let resumable = self.status.state != Terminated;
             self.status.state = Ready;
             self.listen();
             self.present().await?;
+            // Jarvis 1.5.1 (Joel 19 Dec 2026): Resume carries on with the held task, it never needs the
+            // task said again. A fresh screenshot turn goes to the brain.
+            if let (Some(task), true) = (task, resumable) {
+                let cut = if self.step_cut { CUT_NOTE } else { "" };
+                self.resuming = Some(task.clone());
+                self.command(format!("{cut}{CONTINUE_NOTE}{task}"), None).await;
+                self.resuming = None;
+            }
         }
         Ok(())
     }
@@ -531,9 +549,9 @@ impl Owner {
         self.brain_step_from = None;
         self.instant_turn = false;
         self.audio_queue.clear();
-        self.takeover_until = None;
-        self.hold_until = None;
         self.token.cancel();
+        self.batch.reset();
+        self.abort_batch = false;
         self.dialogue = None;
         self.speech = None;
         self.playback = None;
@@ -551,7 +569,14 @@ impl Owner {
     }
 
     async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
-        let leaving_running = self.status.state == Running && state == Listening;
+        // A paused or edited task stays resumable; every other state ends it.
+        let carried = if matches!(state, Paused | Editing) {
+            self.task_text.take().or(self.paused_task.take())
+        } else {
+            self.task_text = None;
+            None
+        };
+        self.paused_task = carried;
         self.retire_generation();
         self.status.scene_revision += 1;
         self.status.state = state;
@@ -559,26 +584,30 @@ impl Owner {
         self.pending = None;
         self.status.observation_id = None;
         self.last = None;
-        self.shapes.clear();
+        // FOUNDER-RULE Joel 19 Dec 2026: a drawing stays until he says clear (or Jarvis clears it); speaking again no longer wipes it.
+        // FIX-CLASS drawing-wiped-on-next-utterance OWNER: control/owner.rs interrupt TEST: cargo test --test control_suite drawing_stays
         // Poll cancellation while releasing. An in-flight apply may still hold
         // the backend lock that release_all_inputs needs. A hidden HUD also
         // needs its paired restore before we present the new state.
         let job = self.job.take();
         let (drained, released, flushed) = tokio::join!(
-            async move {
+            slow_step("last job", async move {
                 match job {
                     Some(job) => Some(job.await.1),
                     None => None,
                 }
-            },
-            self.desktop.release_all_inputs(),
-            async {
+            }),
+            slow_step("release keys", self.desktop.release_all_inputs()),
+            slow_step("stop sound", async {
                 if let Some(audio) = &self.audio {
                     audio.flush_playback().await?;
                 }
                 Ok::<_, AudioError>(())
-            }
+            })
         );
+        let paused = matches!(state, Paused | Editing);
+        self.step_cut = paused
+            && (self.step_cut || matches!(&drained, Some(Completion::Submitted(..) | Completion::Annotated(..) | Completion::Rechecked(..))));
         if let Some(completion) = drained {
             let interrupted = if blocked(state) {
                 ControlError::Blocked(state)
@@ -617,9 +646,6 @@ impl Owner {
                 .await
                 .inspect_err(|error| self.report_error(error))?;
         }
-        if leaving_running {
-            self.takeover_until = Some(Instant::now());
-        }
         released?;
         flushed?;
         Ok(())
@@ -640,12 +666,8 @@ impl Owner {
             Terminated => PillState::Terminated,
         };
         // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        });
+        let drawn = if self.shapes.is_empty() { None } else { self.drawn_bounds };
+        let bounds = reference_bounds(drawn, self.last.as_ref().map(|o| o.bounds));
         Scene {
             revision: self.status.scene_revision,
             bounds,
@@ -708,7 +730,20 @@ impl Owner {
             }
             Completion::Annotated(reply, result, receipt) => {
                 let result = result.map(|shapes| {
+                    if shapes.len() > self.shapes.len() {
+                        self.drawn_at = Some(Instant::now());
+                        if crate::showme::active() {
+                            self.showme_at = Some(Instant::now());
+                            crate::showme::set_drawn(true);
+                        }
+                    }
+                    if remember_for_undo(&mut self.undo, &self.shapes, &shapes) {
+                        self.drawn_at = Some(Instant::now());
+                    }
                     self.shapes = shapes;
+                    if let Some(o) = &self.last {
+                        self.drawn_bounds = Some(o.bounds);
+                    }
                     self.status.scene_revision += 1;
                     receipt.unwrap_or_else(|| self.ack())
                 });
@@ -737,6 +772,9 @@ impl Owner {
             overlay: self.overlay.clone(),
             capture_request: self.capture_request.clone(),
             last: self.last.clone(),
+            batch: None,
+            stale: self.frame_stale,
+            loading: false,
         }
     }
 
@@ -832,6 +870,12 @@ impl Owner {
             self.respond(reply, Err(error));
             return;
         }
+        // 1.6.24-draw FIX-CLASS show-me-must-not-act: "show me where to click" only draws.
+        if crate::showme::active() && gate::acts_on_desktop(&update) {
+            crate::testhook::log_always("showme_refused", gate::summary(&update));
+            self.respond(reply, Ok(ResultMsg::Failed(crate::showme::REFUSED.into())));
+            return;
+        }
         self.status.next_seq += 1;
         if matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_)) {
             let state = if matches!(update, Update::Cancelled(_)) {
@@ -888,6 +932,10 @@ impl Owner {
         }
         let mut work = self.work();
         let instant = self.instant_turn;
+        // 1.5.7 item 8: steps the brain wrote run back to back; only the real program does this.
+        if !instant && reply.command_id.is_some() && crate::desktop::stream::batch_enabled() {
+            work.batch = Some(self.batch.clone());
+        }
         if instant || reply.command_id.is_none() {
             self.own_frames.clear();
             self.brain_step_from = None;
@@ -913,11 +961,23 @@ impl Owner {
                 }
                 let feedback = reply.command_id.is_some()
                     && !matches!(update, Update::Ready(Action::Inspect { .. }));
+                let may_skip = work.batch.is_some() && !batch::changes_window(&update);
+                let was = work.last.as_ref().and_then(|o| o.active_window.clone());
+                // 1.6.0: a step that opens a page or app waits for it to finish loading before Claude's next look.
+                work.loading = batch::changes_window(&update);
                 let result = work.execute(update).await?;
                 // Verification already supplies the post-action observation.
                 // Never label the pre-action frame as the Brain's next view.
                 if feedback
                     && matches!(result, ResultMsg::Executed { .. })
+                    && !(may_skip && work.try_skip_look(was.as_ref()).await)
+                    && let Err(failure) = work.after().await
+                {
+                    return Ok(failure);
+                }
+                // 1.5.7 item 8: a step that ends the batch must leave Claude a real, current screenshot.
+                if work.stale
+                    && batch::stops_batch(&Ok(result.clone()))
                     && let Err(failure) = work.after().await
                 {
                     return Ok(failure);
@@ -963,7 +1023,33 @@ impl Owner {
         if clearing {
             scene.shapes.clear();
         }
-        scene.shapes.extend(changes);
+        // 1.6.0: edits change named objects already drawn; they are never kept as shapes themselves.
+        let (edits, adds): (Vec<_>, Vec<_>) = changes.into_iter().partition(|c| matches!(c, OverlayShape::Edit(_)));
+        let mut edits: Vec<_> = edits.into_iter().filter_map(|c| if let OverlayShape::Edit(e) = c { Some(*e) } else { None }).collect();
+        // 1.6.26 (FIX-CLASS drawing-stacks-on-old-drawing): a new picture (draw without add:true) always replaces the old
+        // one, in the same task too: round 50710167200 K20 showed Claude drawing the weather twice in one task, and a
+        // same-task exception stacked both. OWNER: control/owner.rs annotate TEST: cargo test --lib draw_replaces_
+        let fresh = edits.iter().any(|e| e.id == crate::overlay::svgart::FRESH_DRAWING);
+        edits.retain(|e| e.id != crate::overlay::svgart::FRESH_DRAWING);
+        if fresh {
+            scene.shapes.retain(|s| !matches!(s, OverlayShape::Svg(_)));
+            crate::testhook::log_always("svg_replace", "old drawing taken down for a new one");
+        }
+        if !edits.is_empty() {
+            let missing = crate::overlay::svgart::apply_edits(&mut scene.shapes, &edits, |s| if let OverlayShape::Svg(o) = s { Some(o.as_mut()) } else { None });
+            crate::testhook::log_always("svg_edit", format!("edits={} missing={}", edits.len(), missing.join(",")));
+        }
+        // A new object with a name already on screen replaces the old one (drawing "the sun" again).
+        for add in &adds {
+            if let OverlayShape::Svg(o) = add {
+                scene.shapes.retain(|s| !matches!(s, OverlayShape::Svg(old) if old.id == o.id));
+            }
+        }
+        scene.shapes.extend(adds);
+        crate::overlay::svgart::words_on_top(&mut scene.shapes, |s| matches!(s, OverlayShape::Svg(o) if crate::overlay::svgart::has_words(o)));
+        crate::overlay::svgart::set_summary(crate::overlay::svgart::summary(
+            &scene.shapes.iter().filter_map(|s| if let OverlayShape::Svg(o) = s { Some(o.as_ref()) } else { None }).collect::<Vec<_>>(),
+        ));
         let mut work = self.work();
         self.active_command = reply.command_id.clone();
         self.job = Some(Box::pin(async move {
@@ -981,5 +1067,69 @@ impl Owner {
             .await;
             (work, Completion::Annotated(reply, result, receipt))
         }));
+    }
+}
+
+/// A step a new task waits for: over 300 ms is written to the test record by name.
+pub(super) async fn slow_step<T>(name: &str, step: impl std::future::Future<Output = T>) -> T {
+    let started = Instant::now();
+    let out = step.await;
+    let ms = started.elapsed().as_millis();
+    if ms > 300 {
+        crate::testhook::log_always("slow_step", &format!("{ms} ms {name}"));
+    }
+    out
+}
+
+/// Drawings are placed against the screen they were made on, else the last screenshot.
+fn reference_bounds(drawn: Option<Rect>, last: Option<Rect>) -> Rect {
+    drawn.or(last).unwrap_or(Rect { x: 0, y: 0, width: 1, height: 1 })
+}
+
+const UNDO_STEPS: usize = 8;
+
+/// Keep what was on screen before a change. A clear empties the history. True when something was kept.
+fn remember_for_undo(history: &mut Vec<Vec<OverlayShape>>, old: &[OverlayShape], new: &[OverlayShape]) -> bool {
+    if new.is_empty() {
+        history.clear();
+        return false;
+    }
+    if new == old {
+        return false;
+    }
+    if history.len() >= UNDO_STEPS {
+        history.remove(0);
+    }
+    history.push(old.to_vec());
+    true
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::{OverlayShape, remember_for_undo};
+
+    #[test]
+    fn undo_goes_back_one_whole_drawing_and_never_restores_a_cleared_one() {
+        let point = |x| OverlayShape::Point { at: crate::desktop::NormPoint { x, y: 0.5 } };
+        let (mut history, first, both) = (Vec::new(), vec![point(0.1)], vec![point(0.1), point(0.2), point(0.3)]);
+        assert!(remember_for_undo(&mut history, &[], &first));
+        assert!(remember_for_undo(&mut history, &first, &both));
+        assert!(!remember_for_undo(&mut history, &both, &both));
+        assert_eq!(history.pop(), Some(first.clone()));
+        assert!(!remember_for_undo(&mut history, &first, &[]));
+        assert!(history.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::{Rect, reference_bounds};
+
+    #[test]
+    fn a_drawing_keeps_its_screen_after_stop_wipes_the_screenshot() {
+        let screen = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        assert_eq!(reference_bounds(Some(screen), None), screen);
+        assert_eq!(reference_bounds(None, Some(screen)), screen);
+        assert_eq!(reference_bounds(None, None).width, 1);
     }
 }
