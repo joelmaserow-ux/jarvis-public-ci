@@ -1,8 +1,8 @@
 [package]
 name = "jarvis"
-version = "1.4.0"
+version = "1.6.55"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "Windows voice and vision desktop control agent powered by Claude"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -21,6 +21,8 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tiny-skia = "0.12"
+# 1.6.0: Claude draws in SVG; resvg renders it (own tiny-skia 0.11 inside, pixels copied across)
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
@@ -31,11 +33,17 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
+sonora = { version = "0.3", default-features = false }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 cpal = "0.18.2"
 # whisper.cpp, built by whisper-rs-sys (needs cmake and libclang on the build machine; CI installs both)
-whisper-rs = "0.16"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# 1.5.4: Vulkan runs speech on the laptop's graphics chip (Intel/AMD/NVIDIA); with no usable chip whisper.cpp falls
+# back to the CPU by itself (ggml_backend_vk_reg catches every Vulkan error). CI installs the Vulkan SDK; the zip ships
+# vulkan-1.dll so the exe starts even on a PC without a graphics driver.
+# 1.5.29: Vulkan OFF. On Joel's Intel Iris laptop every 1.5.4+ build died at Vulkan init and rolled back to 1.5.3 (CI has no GPU, never showed). Speech on CPU, as 1.5.3.
+whisper-rs = { version = "0.16" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_UI_Shell", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

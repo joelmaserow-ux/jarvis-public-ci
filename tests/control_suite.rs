@@ -314,7 +314,7 @@ async fn until_logged(io: &Harness, entry: &str) {
 }
 
 #[tokio::test]
-async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator() {
+async fn physical_motion_never_cancels_but_stop_cancels_even_a_blocked_actuator() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     submit(
@@ -339,15 +339,23 @@ async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator(
         at: Instant::now(),
         kind: InputKind::Motion { dx: 300., dy: 300. },
     });
+    // Jarvis 1.5.1 (Joel 19 Dec 2026): the person's own mouse never stops the task. Only Stop does.
     io.physical(InputKind::Motion { dx: 6., dy: 0. });
+    io.physical(InputKind::Motion { dx: 500., dy: 500. });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-    io.physical(InputKind::Motion { dx: 5., dy: 5. });
-    let paused = until_state(&control, SessionState::Paused).await;
+    assert!(!io.tokens.lock().unwrap()[0].is_cancelled());
+    io.hud.push(OverlayEvent::StopClicked);
+    let paused = until_state(&control, SessionState::Terminated).await;
     assert!(paused.generation_id > before.generation_id);
     assert!(paused.scene_revision > before.scene_revision);
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
     assert!(io.trace.lock().unwrap().contains(&"release"));
-    assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
+    // FOUNDER-RULE Joel 19 Dec 2026: ("rocket wiped when he spoke again") a drawing stays through an interruption until he
+    // says clear; this test used to expect the wipe. FIX-CLASS drawing-wiped-on-next-utterance TEST: cargo test --test control_suite
+    assert_eq!(io.scenes.lock().unwrap().last().unwrap().shapes.len(), 1, "the drawing must survive the takeover");
     assert!(pending.await.unwrap().is_err());
     assert!(matches!(
         control
@@ -446,7 +454,10 @@ async fn begin_edit_releases_before_focus_and_locks_execution_until_submit_or_re
     until_state(&control, SessionState::Ready).await;
     submit(&control, Update::Begin(Kind::Action)).await.unwrap();
     io.physical(key("a"));
-    until_state(&control, SessionState::Paused).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_ne!(control.status().await.unwrap().state, SessionState::Paused, "a key never pauses (Jarvis 1.5.1)");
 }
 
 fn delete() -> Update {
@@ -560,17 +571,22 @@ async fn timeout_does_not_execute_and_late_confirmation_cannot_revive_review() {
 async fn cancellation_paths_discard_reviews_including_clicks_outside_the_hud() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    for event in 0..5 {
+    // Jarvis 1.5.1: a click or scroll elsewhere no longer discards a review (the person's mouse never stops a task).
+    let id = review(&control, delete()).await;
+    io.physical(InputKind::Button { button: MouseButton::Left, pressed: true, on_overlay: false });
+    io.physical(InputKind::Scroll { delta: 1 });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Reviewing);
+    control.cancel_review(id).await.unwrap();
+    until_state(&control, SessionState::Paused).await;
+    control.resume().await.unwrap();
+    for event in 0..3 {
         let id = review(&control, delete()).await;
         match event {
             0 => control.cancel_review(id).await.unwrap(),
             1 => io.hud.push(OverlayEvent::CancelClicked(id)),
-            2 => io.physical(InputKind::Button {
-                button: MouseButton::Left,
-                pressed: true,
-                on_overlay: false,
-            }),
-            3 => io.physical(InputKind::Scroll { delta: 1 }),
             _ => io.physical(key("Escape")),
         }
         let status = until_state(&control, SessionState::Paused).await;
@@ -798,10 +814,15 @@ async fn timed_trajectory_applies_button_edges_and_scroll_once_at_capture_offset
 }
 
 #[tokio::test(start_paused = true)]
-async fn physical_takeover_drops_remaining_motor_rows_during_held_drag() {
+async fn stop_drops_remaining_motor_rows_during_held_drag_and_the_mouse_does_not() {
     let (io, control, pending) = trajectory().await;
     io.physical(InputKind::Motion { dx: -10., dy: 0. });
-    until_state(&control, SessionState::Paused).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running, "Jarvis 1.5.1: the mouse never stops a drag");
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
     assert!(pending.await.unwrap().is_err());
     assert!(io.trace.lock().unwrap().contains(&"release"));
     assert!(
@@ -1093,7 +1114,10 @@ async fn new_command_fences_old_brain_and_tool_result_returns_to_active_stream()
     events.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
     until_logged(&io, "play").await;
     io.physical(key("Space"));
-    until_state(&control, SessionState::Paused).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_ne!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(!ctx.cancellation_token.is_cancelled());
     // Stop still ends it.
     io.hud.push(OverlayEvent::StopClicked);
@@ -1229,11 +1253,12 @@ async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
         Ok(ResultMsg::Nack { .. })
     ));
     assert!(io.applied.lock().unwrap().is_empty());
-    // FOUNDER-RULE Joel 18 Dec 2026 9:51am: the user's own key PAUSES the task; it is never ended.
+    // Jarvis 1.5.1 (Joel 19 Dec 2026): the user's own key neither pauses nor ends the task.
     io.physical(key("Key"));
-    until_state(&control, SessionState::Paused).await;
-    assert!(!ctx.cancellation_token.is_cancelled());
-    until_state(&control, SessionState::Running).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     assert!(!ctx.cancellation_token.is_cancelled());
     assert_eq!(io.brains.lock().unwrap().len(), 1);
 }
@@ -1534,7 +1559,7 @@ async fn with_stalled_audio(
 }
 
 #[tokio::test(start_paused = true)]
-async fn physical_input_during_local_speech_cleanup_still_takes_over() {
+async fn physical_input_during_local_speech_cleanup_does_not_take_over() {
     for kind in [
         key("Key"),
         InputKind::Motion { dx: 10., dy: 0. },
@@ -1559,14 +1584,11 @@ async fn physical_input_during_local_speech_cleanup_still_takes_over() {
         until_logged(&io, "flushing").await;
         tokio::time::advance(Duration::from_millis(50)).await;
         io.physical(kind);
-        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-        assert!(
-            io.brains.lock().unwrap()[0]
-                .0
-                .cancellation_token
-                .is_cancelled()
-        );
-        assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(control.status().await.unwrap().state, SessionState::Paused);
+        // (The brain here is cancelled by the barge-in itself, not by the person's input.)
     }
 }
 
@@ -1693,7 +1715,7 @@ async fn deadline_cancels_a_stalled_backend_and_releases_held_inputs() {
 }
 
 #[tokio::test]
-async fn keyboard_takeover_preempts_a_stalled_canvas_update() {
+async fn stop_preempts_a_stalled_canvas_update_but_a_key_does_not() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     io.stall_canvas.store(true, Ordering::Relaxed);
@@ -1710,7 +1732,12 @@ async fn keyboard_takeover_preempts_a_stalled_canvas_update() {
     });
     until_logged(&io, "canvas").await;
     io.physical(key("a"));
-    until_state(&control, SessionState::Paused).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
     assert!(draw.await.unwrap().is_err());
     assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
 }
@@ -4307,48 +4334,129 @@ async fn review_deferred_audio_stays_fifo_when_new_audio_arrives_during_confirme
     until_state(&control, SessionState::Listening).await;
 }
 
-// Skydive parity #7. FOUNDER-RULE Joel 18 Dec 2026 9:51am: "It should only stop doing a task when I tell it to stop
-// doing the task, or pause, or dismiss it". The user's own mouse PAUSES a running brain task (the in-flight step is
-// cancelled and reported back), the brain stream is kept, and the task carries on once the user is still.
+// Jarvis 1.5.1, FOUNDER-RULE Joel 19 Dec 2026: "When I move my mouse I don't want it to just stop working."
+// This REPLACES the old Skydive parity #7 test (the user's mouse used to pause the task). Physical motion, clicks,
+// scrolls and keys never change the state of a running task and never cancel its step. Only Stop does.
 #[tokio::test]
-async fn user_mouse_pauses_a_brain_task_and_it_resumes_when_they_stop() {
+async fn physical_mouse_clicks_scrolls_and_keys_never_pause_a_running_task() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     control.command("type something slowly".into()).await.unwrap();
     until_inputs(&io, 2).await;
     let (ctx, _) = io.brains.lock().unwrap()[0].clone();
     let before = control.status().await.unwrap();
-    let offset = io.brain_inputs.lock().unwrap().len();
     queue_brain_update(&io, &control, Update::Ready(Action::Text("slow".into()))).await;
     until_logged(&io, "holding").await;
-    // Planted fail: a twitch inside the deadband is not a takeover.
-    io.physical(InputKind::Motion { dx: 2., dy: 2. });
-    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-    io.physical(InputKind::Motion { dx: 40., dy: 0. });
-    let paused = until_state(&control, SessionState::Paused).await;
-    assert_eq!(paused.generation_id, before.generation_id, "the task must be kept, not replaced");
+    for kind in [
+        InputKind::Motion { dx: 2., dy: 2. },
+        InputKind::Motion { dx: 400., dy: 300. },
+        InputKind::Button { button: MouseButton::Left, pressed: true, on_overlay: false },
+        InputKind::Button { button: MouseButton::Left, pressed: false, on_overlay: false },
+        InputKind::Scroll { delta: 3 },
+        key("a"),
+        key("Escape"),
+    ] {
+        io.physical(kind);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let status = control.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Running, "physical input must not pause or stop the task");
+        assert_eq!(status.generation_id, before.generation_id);
+    }
     assert!(!ctx.cancellation_token.is_cancelled(), "the brain must stay open");
-    assert!(io.trace.lock().unwrap().contains(&"release"));
-    until_inputs(&io, offset + 1).await;
-    assert!(matches!(&io.brain_inputs.lock().unwrap()[offset],
-        BrainInput::ToolResult { result: ResultMsg::Nack { reason, .. }, .. } if reason.starts_with("Paused")));
-    // Typing while paused keeps it paused and joins the same task.
-    control.command("and make it bold".into()).await.unwrap();
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    let resumed = until_state(&control, SessionState::Running).await;
-    assert_eq!(resumed.generation_id, before.generation_id);
-    assert!(!ctx.cancellation_token.is_cancelled());
-    assert!(io.brain_inputs.lock().unwrap().iter().any(|i| matches!(i, BrainInput::Text(t) if t == "and make it bold")));
-    // The same task carries on: its next step runs.
-    assert!(matches!(
-        brain_submit(&io, &control, Update::Ready(Action::Text("done".into()))).await,
-        ResultMsg::Executed { .. }
-    ));
-    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    assert!(!io.tokens.lock().unwrap().iter().any(|t| t.is_cancelled()), "the step in flight must not be cancelled");
     // Stop still ends it.
     io.hud.push(OverlayEvent::StopClicked);
     until_state(&control, SessionState::Terminated).await;
     assert!(ctx.cancellation_token.is_cancelled());
+}
+
+// Jarvis 1.5.1 (Joel 19 Dec 2026: pressing Resume after a pause did nothing, he had to say the task again).
+// A paused task keeps its instruction; Resume sends the brain a continue turn for the same task.
+#[tokio::test]
+async fn resume_after_a_pause_continues_the_same_task_instead_of_doing_nothing() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("rename the folder to Taxes".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    // Pause: open the text box over the running task, then cancel it (the pill's pause path).
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.hud.push(OverlayEvent::CancelEdit);
+    until_state(&control, SessionState::Paused).await;
+    io.hud.push(OverlayEvent::ResumeClicked);
+    until_state(&control, SessionState::Running).await;
+    timeout(Duration::from_secs(2), async {
+        while io.brains.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Resume must open a new brain turn for the held task");
+    until_inputs(&io, 2).await;
+    let texts: Vec<String> = io
+        .brain_inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|i| match i {
+            BrainInput::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    let last = texts.last().unwrap();
+    assert!(last.contains("Continue the same task"), "{last}");
+    assert!(last.contains("rename the folder to Taxes"), "{last}");
+    // A Stop (not a pause) is final: Resume afterwards starts nothing.
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
+    let brains = io.brains.lock().unwrap().len();
+    control.resume().await.unwrap();
+    until_state(&control, SessionState::Ready).await;
+    assert_eq!(io.brains.lock().unwrap().len(), brains);
+}
+
+// 22 Dec 2026 (Windows round K6): "pause" landed as a drawing was going up. The drawing was taken off the screen, Resume did not
+// say so, and Claude answered "already drawn". Words added while the task ran were lost too.
+#[tokio::test]
+async fn resume_says_which_step_the_pause_cut_off_and_keeps_the_added_words() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let last_text = |io: &Harness| {
+        io.brain_inputs.lock().unwrap().iter().rev().find_map(|i| if let BrainInput::Text(t) = i { Some(t.clone()) } else { None }).unwrap()
+    };
+    let pause_and_resume = async |io: &Arc<Harness>, turns: usize| {
+        io.hud.push(OverlayEvent::BeginEdit);
+        until_state(&control, SessionState::Editing).await;
+        io.hud.push(OverlayEvent::CancelEdit);
+        until_state(&control, SessionState::Paused).await;
+        io.hud.push(OverlayEvent::ResumeClicked);
+        until_state(&control, SessionState::Running).await;
+        timeout(Duration::from_secs(2), async {
+            while io.brains.lock().unwrap().len() < turns {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Resume opens a new turn");
+        until_inputs(io, 2).await;
+    };
+    control.command("draw a rocket".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    control.command("also animate it launching".into()).await.unwrap();
+    queue_brain_update(&io, &control, Update::Ready(Action::Text("slow".into()))).await;
+    until_logged(&io, "holding").await;
+    pause_and_resume(&io, 2).await;
+    let text = last_text(&io);
+    assert!(text.contains("cut off your last step"), "{text}");
+    assert!(text.contains("draw a rocket") && text.contains("also animate it launching"), "{text}");
+    // Paused again with no step in flight: nothing was cut off, and the task is still whole.
+    pause_and_resume(&io, 3).await;
+    let text = last_text(&io);
+    assert!(!text.contains("cut off your last step"), "{text}");
+    assert!(text.contains("draw a rocket") && text.contains("also animate it launching"), "{text}");
 }
 
 // Skydive parity #7: the shipped Esc-Esc stop window is 1 s (spec), and Esc inside the text box never stops.
@@ -4480,4 +4588,134 @@ async fn one_batch_click_type_enter_all_run_but_a_second_old_click_is_refused() 
     }
     assert!(matches!(&results[3].1, ResultMsg::Nack { reason, .. } if reason == "Stale observation"), "{:?}", results[3]);
     assert_eq!(io.applied.lock().unwrap().len(), 3);
+}
+
+// Jarvis 1.5.1 (Joel 19 Dec 2026): the person may switch tabs or apps while Jarvis works. A click is never applied
+// to the window the person moved to. Claude gets a plain note and a fresh screenshot instead.
+#[tokio::test]
+async fn a_click_is_never_applied_to_a_window_the_person_switched_to() {
+    struct SwitchedAway {
+        io: Arc<Harness>,
+    }
+
+    impl DesktopBackend for SwitchedAway {
+        fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.io.observe(request)
+        }
+
+        fn apply(
+            &self,
+            id: u64,
+            primitive: Primitive,
+            token: tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.io.apply(id, primitive, token)
+        }
+
+        fn foreground(&self) -> BoxFuture<'_, Result<Option<jarvis::desktop::WindowInfo>, DesktopError>> {
+            Box::pin(async {
+                Ok(Some(jarvis::desktop::WindowInfo { id: "the-persons-window".into(), title: "Spotify".into(), app: None, bounds: None }))
+            })
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            DesktopBackend::events(self.io.as_ref())
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.io.release_all_inputs()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+    }
+
+    let io = Arc::new(Harness::default());
+    let desktop = Arc::new(SwitchedAway { io: io.clone() });
+    let control = start_control(
+        config(),
+        desktop,
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle { brain: io.clone(), speech: io.clone(), motor: io.clone(), verify: io.clone(), capabilities: io.capabilities },
+    )
+    .await
+    .unwrap();
+    control.command("click save".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let result = brain_submit(
+        &io,
+        &control,
+        Update::Ready(Action::Click { target: Target::Point(NormPoint { x: 0.5, y: 0.5 }), button: MouseButton::Left, count: 1 }),
+    )
+    .await;
+    match result {
+        ResultMsg::Failed(note) => assert!(note.contains("Spotify") && note.contains("fresh screenshot"), "{note}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(io.applied.lock().unwrap().is_empty(), "nothing may be applied to the person's window");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running, "the task carries on");
+}
+
+// 22 Dec 2026 (Windows, K1 ten times): remembered steps ran against the screenshot of the task before. Once it had aged out every key was
+// refused, none was pressed, and the replay still ended "ok". A replay now looks first, and a refused step is a failure.
+async fn control_on(desktop: Arc<dyn DesktopBackend>, io: &Arc<Harness>) -> ControlHandle {
+    start_control(
+        config(),
+        desktop,
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle { brain: io.clone(), speech: io.clone(), motor: io.clone(), verify: io.clone(), capabilities: io.capabilities },
+    )
+    .await
+    .unwrap()
+}
+
+fn remembered_steps() -> Vec<Update> {
+    vec![
+        Update::Ready(Action::Key { chord: vec!["Ctrl".into(), "F".into()] }),
+        Update::Ready(Action::Text("butter".into())),
+        Update::Ready(Action::Key { chord: vec!["Enter".into()] }),
+    ]
+}
+
+#[tokio::test]
+async fn a_replay_presses_its_keys_even_when_the_last_screenshot_has_aged_out() {
+    let io = Arc::new(Harness::default());
+    let desktop = jarvis::desktop::fake::FakeDesktop::new();
+    let control = control_on(Arc::new(desktop.clone()), &io).await;
+    assert_eq!(jarvis::learn::run_steps(&control, remembered_steps()).await, jarvis::learn::Replayed::Done);
+    assert_eq!(desktop.recorded().len(), 3);
+    for _ in 0..20 {
+        desktop.observe(CaptureRequest::default()).await.unwrap(); // other looks: the old screenshot is gone
+    }
+    assert_eq!(jarvis::learn::run_steps(&control, remembered_steps()).await, jarvis::learn::Replayed::Done);
+    assert_eq!(desktop.recorded().len(), 6, "every remembered key was really pressed the second time too");
+}
+
+#[tokio::test]
+async fn a_replay_whose_step_is_refused_is_a_failure_not_done() {
+    struct AlwaysStale(jarvis::desktop::fake::FakeDesktop);
+    impl DesktopBackend for AlwaysStale {
+        fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.0.observe(request)
+        }
+        fn apply(&self, id: u64, _: Primitive, _: tokio_util::sync::CancellationToken) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            Box::pin(async move { Err(DesktopError::StaleObservation(id)) })
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.0.events()
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.0.release_all_inputs()
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+    }
+    let io = Arc::new(Harness::default());
+    let control = control_on(Arc::new(AlwaysStale(jarvis::desktop::fake::FakeDesktop::new())), &io).await;
+    let ended = jarvis::learn::run_steps(&control, remembered_steps()).await;
+    assert_eq!(ended, jarvis::learn::Replayed::Failed("Stale observation".into()));
 }

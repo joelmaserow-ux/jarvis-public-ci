@@ -69,7 +69,35 @@ pub fn best_match<'a>(query: &str, names: &'a [String], cutoff: f64) -> Option<&
 }
 
 #[cfg(target_os = "windows")]
-pub use windows::launch;
+pub use windows::{launch, resolve, warm};
+
+/// Jarvis 1.5.32 (Joel 20 Dec 2026 11:29am: "I told it to open WhatsApp and it went to the website not the app ...
+/// even though the app was in the taskbar"): no installed apps off Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn resolve(_name: &str, _exact: bool, _wait: bool) -> Option<(String, std::ffi::OsString)> {
+    None
+}
+#[cfg(not(target_os = "windows"))]
+pub fn warm() {}
+
+/// The installed name a spoken name means. `exact` = same words only; else close names count too.
+pub fn pick<'a>(query: &str, names: &'a [String], exact: bool) -> Option<&'a String> {
+    if exact { exact_match(query, names) } else { best_match(query, names, 0.6) }
+}
+
+/// The exact installed-app name for a spoken name ("whatsapp" -> "WhatsApp"): same letters and words only, so
+/// "open youtube" never starts a "YouTube Music" app.
+pub fn exact_match<'a>(query: &str, names: &'a [String]) -> Option<&'a String> {
+    let q = normalise(query);
+    let q2 = q.replace(' ', "");
+    if q.is_empty() {
+        return None;
+    }
+    names.iter().find(|n| {
+        let nn = normalise(n);
+        nn == q || nn.replace(' ', "") == q2
+    })
+}
 
 #[cfg(target_os = "windows")]
 mod windows {
@@ -81,7 +109,52 @@ mod windows {
         process::{Command, Stdio},
     };
 
-    use super::best_match;
+    use super::{best_match, pick};
+    use std::ffi::OsString;
+    use std::sync::OnceLock;
+
+    /// Installed apps (Start-menu shortcuts first, then Store apps), read once in the background at start-up:
+    /// Get-StartApps takes 1-2 s, which must never sit inside an "open WhatsApp".
+    static INSTALLED: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
+
+    fn installed() -> &'static [(String, OsString)] {
+        INSTALLED.get_or_init(|| {
+            let mut all: Vec<(String, OsString)> =
+                shortcuts().into_iter().map(|(n, p)| (n, p.into_os_string())).collect();
+            for (n, id) in start_apps() {
+                if !all.iter().any(|(m, _)| m.eq_ignore_ascii_case(&n)) {
+                    all.push((n, OsString::from(format!("shell:AppsFolder\\{id}"))));
+                }
+            }
+            all
+        })
+    }
+
+    static SHORTCUTS: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
+
+    fn shortcut_list() -> &'static [(String, OsString)] {
+        SHORTCUTS.get_or_init(|| shortcuts().into_iter().map(|(n, p)| (n, p.into_os_string())).collect())
+    }
+
+    pub fn warm() {
+        let _ = std::thread::Builder::new().name("apps-warm".into()).spawn(|| {
+            let _ = shortcut_list();
+            let _ = installed();
+        });
+    }
+
+    /// The installed app for a name and what explorer.exe opens for it. `exact` = same words only;
+    /// `wait` = false answers None while the list is still loading (the instant path never waits).
+    pub fn resolve(name: &str, exact: bool, wait: bool) -> Option<(String, OsString)> {
+        // 1.6.9 (Joel 20 Dec 2026: "I asked it to message you in Discord and then it opened the website initially but
+        // it corrected itself and went to the app. It shouldn't be making those mistakes because that costs time"):
+        // while the full list (Get-StartApps, 1-2 s) is still loading, the Start-menu shortcuts alone (a quick folder
+        // read) still answer, so a fresh start or update never sends "open Discord" to the website.
+        let list = if wait { installed() } else { INSTALLED.get().map(Vec::as_slice).unwrap_or_else(shortcut_list) };
+        let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
+        let hit = pick(name, &names, exact)?;
+        list.iter().find(|(n, _)| n == hit).cloned()
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -156,7 +229,16 @@ mod windows {
     }
 
     /// Returns a plain sentence saying what was opened, or an error when no app matches.
-    pub fn launch(name: &str) -> Result<String, String> {
+    /// `exact` (a spoken "open X" for a name Jarvis does not know): only that app, never a close name, so
+    /// "open youtube" goes to the website or Claude rather than starting "YouTube Music".
+    pub fn launch(name: &str, exact: bool) -> Result<String, String> {
+        if let Some((hit, target)) = resolve(name, exact, true) {
+            open(&target)?;
+            return Ok(format!("opened '{hit}'"));
+        }
+        if exact {
+            return Err(format!("no app called '{name}' found"));
+        }
         let links = shortcuts();
         let names: Vec<String> = links.keys().cloned().collect();
         if let Some(hit) = best_match(name, &names, 0.6) {
@@ -188,6 +270,16 @@ mod tests {
         assert_eq!(best_match("chrome", &n, 0.6).unwrap(), "Chrome Remote Desktop");
         assert_eq!(best_match("google", &n, 0.6).unwrap(), "Google Chrome");
         assert_eq!(best_match("remote", &n, 0.6).unwrap(), "Chrome Remote Desktop");
+    }
+
+    #[test]
+    fn an_exact_launch_never_takes_a_close_name() {
+        let n = names(&["Mail", "Teams", "YouTube Music", "WhatsApp"]);
+        for said in ["gmail", "youtube", "steam"] {
+            assert_eq!(pick(said, &n, true), None, "{said}");
+        }
+        assert_eq!(pick("whats app", &n, true).unwrap(), "WhatsApp");
+        assert_eq!(pick("youtube", &n, false).unwrap(), "YouTube Music");
     }
 
     #[test]
