@@ -9,12 +9,17 @@ pub mod early;
 pub mod interim;
 pub mod model;
 pub mod phrase;
+pub mod polish;
 pub mod resample;
+pub mod silero;
 pub mod vad;
 pub mod wav;
 
 #[cfg(target_os = "windows")]
 pub mod engine;
+
+/// The message for a microphone that opens but delivers only zeros (the stream itself is still running).
+pub const SILENT_MIC: &str = "Jarvis hears only silence from your microphone. In Windows Settings, open Privacy & security, then Microphone, and turn on Let desktop apps access your microphone. Also check the right microphone is the default.";
 
 /// Events from the speech engine to the app loop.
 #[derive(Clone, Debug, PartialEq, Eq)]

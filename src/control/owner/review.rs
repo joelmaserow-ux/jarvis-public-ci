@@ -113,14 +113,23 @@ impl Owner {
             self.refuse_withdrawn(reply).await;
             return;
         }
+        // 1.6.50 (task battery 228): a step in Jarvis's own hidden browser, or a file job, touches nothing on the
+        // person's screen, so a screen that changed during the countdown is no reason to cancel it and pause.
+        let off_screen = self.pending.as_ref().is_some_and(|p| {
+            matches!(&p.update, Update::SemanticAction { intent, .. } if intent == "files" || crate::browser::is_tool(intent))
+        });
         let mut work = self.work();
         let mut scene = self.scene();
         scene.pill = PillState::Running;
         self.job = Some(Box::pin(async move {
             let result = async {
                 let before = work.last.clone().expect("review has a baseline");
-                let after = work.capture(work.capture_request.clone()).await?;
-                let gate = gate::recheck(&before, &after);
+                let gate = if off_screen {
+                    Gate::Allow
+                } else {
+                    let after = work.capture(work.capture_request.clone()).await?;
+                    gate::recheck(&before, &after)
+                };
                 if gate == Gate::Allow {
                     work.wait(work.overlay.present(scene)).await?;
                 }

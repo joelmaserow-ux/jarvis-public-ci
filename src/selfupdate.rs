@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 
 pub const DOMAIN: &[u8] = b"skydive-update-v1\n";
 /// Vantage update key, public half (same key pinned in the 0.3.x update.py).
-pub const UPDATE_PUB_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-pub const DEFAULT_URL: &str = "https://update.invalid/jarvis";
+pub const UPDATE_PUB_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const DEFAULT_URL: &str = "https://update.invalid/JJJJJJJJJJJJJJJJJJJJJJJJJJJJ";
 const MAX_APP_ZIP: u64 = 20 * 1024 * 1024;
 const MAX_RUST_ZIP: u64 = 600 * 1024 * 1024;
 pub const OLD_SUFFIX: &str = ".old-update";
@@ -228,15 +228,20 @@ pub fn apply(stage: &Path, install: &Path) -> Result<Vec<PathBuf>, String> {
         for src in files_under(stage).into_iter().filter(|p| !is_old(p)) {
             let rel = src.strip_prefix(stage).map_err(|e| e.to_string())?;
             let dst = install.join(rel);
+            // A test record or log packed by the build never replaces this computer's own.
+            if rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
+                continue;
+            }
             if dst.exists() && same_file(&src, &dst) {
                 continue;
             }
             if let Some(p) = dst.parent() {
                 std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
+            // A copy left by an earlier update is stale: a rollback must never restore it.
+            let old = old_of(&dst);
+            let _ = std::fs::remove_file(&old);
             if dst.exists() {
-                let old = old_of(&dst);
-                let _ = std::fs::remove_file(&old);
                 std::fs::rename(&dst, &old).map_err(|e| format!("rename {}: {e}", dst.display()))?;
             }
             done.push(dst.clone());
@@ -302,7 +307,7 @@ pub fn mark_bad(install: &Path, version: &str) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     map.insert(version.to_owned(), now.into());
     let _ = std::fs::create_dir_all(update_dir(install));
-    let _ = std::fs::write(path, serde_json::Value::Object(map).to_string());
+    let _ = jarvis::settings::write_whole(&path, serde_json::Value::Object(map).to_string());
 }
 
 async fn get_limited(client: &reqwest::Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -319,10 +324,11 @@ async fn get_limited(client: &reqwest::Client, url: &str, limit: u64) -> Result<
 
 /// One check. Ok(None) = up to date (or this version failed here before); Ok(Some) = staged and checked.
 pub async fn check_once(install: &Path) -> Result<Option<Staged>, String> {
-    use futures::StreamExt;
     let client = reqwest::Client::builder()
         .user_agent(format!("Jarvis-Rust/{}", current_version()))
-        .timeout(Duration::from_secs(1800))
+        // No limit on the whole request: a slow link still finishes. Only a stalled one is given up.
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
     let base = base_url();
@@ -347,29 +353,7 @@ pub async fn check_once(install: &Path) -> Result<Option<Staged>, String> {
         return Ok(Some(Staged { version: signed.version, dir: stage }));
     }
     let _ = std::fs::remove_file(&ready);
-    let part = up.join("download.part");
-    let resp = client.get(format!("{base}/{}", rust.file)).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("{}: HTTP {}", rust.file, resp.status()));
-    }
-    let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut got: u64 = 0;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
-        got += chunk.len() as u64;
-        if got > rust.size {
-            return Err("Jarvis zip is bigger than signed".into());
-        }
-        hasher.update(&chunk);
-        out.write_all(&chunk).map_err(|e| e.to_string())?;
-    }
-    drop(out);
-    if got != rust.size || format!("{:x}", hasher.finalize()) != rust.sha256 {
-        let _ = std::fs::remove_file(&part);
-        return Err("Jarvis zip does not match the signed size/sha256: ignored".into());
-    }
+    let part = download(&client, &format!("{base}/{}", rust.file), &rust, &up).await?;
     let unpacked = unpack(&part, &stage);
     let _ = std::fs::remove_file(&part);
     unpacked?;
@@ -377,11 +361,90 @@ pub async fn check_once(install: &Path) -> Result<Option<Staged>, String> {
     Ok(Some(Staged { version: signed.version, dir: stage }))
 }
 
+/// How much of the part on disk to keep, given the answer to "bytes=<have>-": all of it on a matching 206, none on 200.
+fn resume_from(status: u16, content_range: Option<&str>, have: u64) -> Result<u64, String> {
+    match status {
+        200 => Ok(0),
+        206 if content_range.is_some_and(|r| r.starts_with(&format!("bytes {have}-"))) => Ok(have),
+        _ => Err(format!("HTTP {status}")),
+    }
+}
+
+/// Fetches the signed Jarvis zip into `up`, carrying on from what an interrupted try left (the laptop closed, the
+/// network dropped). Whatever way it arrived, the whole file must match the signed size and hash.
+async fn download(client: &reqwest::Client, url: &str, rust: &Signed, up: &Path) -> Result<PathBuf, String> {
+    use futures::StreamExt;
+    let name = format!("download-{}.part", rust.sha256.get(..16).unwrap_or(&rust.sha256));
+    // Parts of other releases are never carried on.
+    for f in files_under(up) {
+        let other = f.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with("download") && n.ends_with(".part") && *n != *name
+        });
+        if other {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+    let part = up.join(&name);
+    let have = std::fs::metadata(&part).map(|m| m.len()).ok().filter(|n| *n <= rust.size).unwrap_or(0);
+    if have < rust.size {
+        let mut req = client.get(url);
+        if have > 0 {
+            req = req.header("Range", format!("bytes={have}-"));
+        }
+        let resp = req.send().await.map_err(|e| format!("{url}: {e}"))?;
+        let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+        let keep = match resume_from(resp.status().as_u16(), range, have) {
+            Ok(keep) => keep,
+            Err(e) => {
+                // 416 or a wrong range: the part is no use, the next check starts clean.
+                if matches!(resp.status().as_u16(), 206 | 416) {
+                    let _ = std::fs::remove_file(&part);
+                }
+                return Err(format!("{url}: {e}"));
+            }
+        };
+        let mut open = std::fs::OpenOptions::new();
+        open.create(true);
+        if keep > 0 {
+            open.append(true);
+        } else {
+            open.write(true).truncate(true);
+        }
+        let mut out = open.open(&part).map_err(|e| e.to_string())?;
+        let mut got = keep;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            // An error here leaves the part for the next try.
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            got += chunk.len() as u64;
+            if got > rust.size {
+                drop(out);
+                let _ = std::fs::remove_file(&part);
+                return Err("Jarvis zip is bigger than signed".into());
+            }
+            out.write_all(&chunk).map_err(|e| e.to_string())?;
+        }
+        // The connection ended cleanly but short: keep it and carry on next time.
+        if got < rust.size {
+            return Err("Jarvis zip download stopped part way".into());
+        }
+    }
+    let mut hasher = Sha256::new();
+    let mut file = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+    let size = std::io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
+    drop(file);
+    if size != rust.size || format!("{:x}", hasher.finalize()) != rust.sha256 {
+        let _ = std::fs::remove_file(&part);
+        return Err("Jarvis zip does not match the signed size/sha256: ignored".into());
+    }
+    Ok(part)
+}
+
 /// Background checker: 5 s after start, then every 2 min (the feed is one small file). The latest staged update is published on the channel.
 pub fn spawn_checker() -> tokio::sync::watch::Receiver<Option<Staged>> {
     let (tx, rx) = tokio::sync::watch::channel(None);
     let Some(install) = install_dir() else { return rx };
-    clean_old(&install);
     let first = test_env("JARVIS_UPDATE_FIRST_MS").and_then(|v| v.parse().ok()).unwrap_or(5_000);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(first)).await;
@@ -408,8 +471,11 @@ pub fn idle_needed() -> Duration {
     Duration::from_millis(test_env("JARVIS_UPDATE_IDLE_MS").and_then(|v| v.parse().ok()).unwrap_or(20_000))
 }
 
+/// 1.6.16: set on a start that should begin asleep (hidden until the shortcut).
+pub const START_ASLEEP_ENV: &str = "JARVIS_START_ASLEEP";
+
 /// Swaps the staged files in and hands over to the renamed old exe as a start watcher. Ok = this process must exit now.
-pub fn install_now(staged: &Staged) -> Result<(), String> {
+pub fn install_now(staged: &Staged, asleep: bool) -> Result<(), String> {
     let install = install_dir().ok_or("no install folder")?;
     let changed = apply(&staged.dir, &install)?;
     let exe = install.join("jarvis.exe");
@@ -417,8 +483,15 @@ pub fn install_now(staged: &Staged) -> Result<(), String> {
     let watcher = if watcher.exists() { watcher } else { exe.clone() };
     let list = update_dir(&install).join("changed.json");
     let names: Vec<String> = changed.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    std::fs::write(&list, serde_json::to_string(&names).unwrap_or_default()).map_err(|e| e.to_string())?;
-    let spawned = std::process::Command::new(&watcher)
+    jarvis::settings::write_whole(&list, serde_json::to_string(&names).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let mut watch = std::process::Command::new(&watcher);
+    // 1.6.16: an update while Jarvis is asleep (hidden) starts the new version asleep too, never popping it up.
+    if asleep {
+        watch.env(START_ASLEEP_ENV, "1");
+    } else {
+        watch.env_remove(START_ASLEEP_ENV);
+    }
+    let spawned = watch
         .args(["update-watch", "--pid", &std::process::id().to_string(), "--version", &staged.version])
         .arg("--dir")
         .arg(&install)
@@ -456,6 +529,29 @@ fn wait_pid_exit(pid: u32, ms: u32) {
     }
 }
 
+/// The new version's first 20 s (`looks` of 0.1 s). Ending with success is not a failed start: the person quit it, or
+/// started Jarvis again (the newest copy closes the others with exit code 0). A crash is a non-zero code.
+fn stays_up(child: &mut std::process::Child, looks: u32) -> bool {
+    for _ in 0..looks {
+        std::thread::sleep(Duration::from_millis(100));
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Started well: the old copies go. Did not: they come back.
+fn settle(up: bool, install: &Path, changed: &[PathBuf]) {
+    if up {
+        clean_old(install);
+    } else {
+        rollback(changed);
+    }
+}
+
 /// `jarvis.exe.old-update update-watch`: waits for the old Jarvis to exit, starts the new one, and rolls back if it
 /// does not stay up for 20 s.
 pub fn watch(pid: u32, version: &str, install: &Path) -> Result<(), String> {
@@ -470,16 +566,14 @@ pub fn watch(pid: u32, version: &str, install: &Path) -> Result<(), String> {
     let exe = install.join("jarvis.exe");
     let start = |exe: &Path| std::process::Command::new(exe).current_dir(install).env_remove("JARVIS_TEST_VERSION").spawn();
     let up = match start(&exe) {
-        Ok(mut child) => (0..200).all(|_| {
-            std::thread::sleep(Duration::from_millis(100));
-            matches!(child.try_wait(), Ok(None))
-        }),
+        Ok(mut child) => stays_up(&mut child, 200),
         Err(e) => {
             eprintln!("Jarvis: could not start the new version: {e}");
             false
         }
     };
     if up {
+        settle(true, install, &changed);
         jarvis::testhook::log_always("update_done", version);
         return Ok(());
     }
@@ -487,7 +581,7 @@ pub fn watch(pid: u32, version: &str, install: &Path) -> Result<(), String> {
     eprintln!("{msg}");
     jarvis::testhook::log_always("update_rollback", version);
     mark_bad(install, version);
-    rollback(&changed);
+    settle(false, install, &changed);
     let _ = std::fs::write(install.join("jarvis-error.txt"), format!("{msg}\n"));
     start(&exe).map_err(|e| format!("restart old Jarvis: {e}"))?;
     Ok(())
@@ -553,6 +647,98 @@ mod tests {
         assert_eq!(rust_entry(&app_zip("1.1.2", &t), "1.1.2").unwrap().file, "Jarvis-1.1.2.zip");
         assert!(rust_entry(&app_zip("1.1.3", &t), "1.1.3").is_err());
         assert!(rust_entry(&app_zip("1.1.2", &t.replace("Jarvis-1.1.2.zip", "../x.zip")), "1.1.2").is_err());
+    }
+
+    #[test]
+    fn old_copies_stay_until_the_new_version_has_stayed_up() {
+        let start_up = include_str!("selfupdate.rs");
+        let checker = &start_up[start_up.find("pub fn spawn_checker").unwrap()..start_up.find("pub fn idle_needed").unwrap()];
+        assert!(!checker.contains("clean_old("), "a new version that then dies must still be rolled back");
+        let root = std::env::temp_dir().join(format!("jv-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (install, stage) = (root.join("Jarvis"), root.join("stage"));
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        for (name, old, new) in [("jarvis.exe", "old exe", "new exe"), ("vulkan-1.dll", "old dll", "new dll"), ("jarvis-record.log", "mine", "CI's")] {
+            std::fs::write(install.join(name), old).unwrap();
+            std::fs::write(stage.join(name), new).unwrap();
+        }
+        let changed = apply(&stage, &install).unwrap();
+        assert_eq!(std::fs::read(install.join("jarvis-record.log")).unwrap(), b"mine");
+        settle(false, &install, &changed);
+        assert_eq!(std::fs::read(install.join("vulkan-1.dll")).unwrap(), b"old dll");
+        let changed = apply(&stage, &install).unwrap();
+        settle(true, &install, &changed);
+        assert!(!old_of(&install.join("vulkan-1.dll")).exists());
+        assert_eq!(std::fs::read(install.join("vulkan-1.dll")).unwrap(), b"new dll");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clean_exit_is_not_a_failed_start() {
+        let run = |arg: &str| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(arg)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            stays_up(&mut child, 200)
+        };
+        assert!(run("--list"));
+        assert!(!run("--no-such-option"));
+    }
+
+    /// One request answered by a tiny local server: the status line and headers given, then `body`.
+    fn serve_once(head: &'static str, body: &'static [u8]) -> (String, std::thread::JoinHandle<String>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/J.zip", server.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap() == 1 {
+                req.push(byte[0]);
+            }
+            write!(s, "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            s.write_all(body).unwrap();
+            String::from_utf8_lossy(&req).to_ascii_lowercase()
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_download_carries_on_and_is_still_checked_whole() {
+        let up = std::env::temp_dir().join(format!("jv-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&up);
+        std::fs::create_dir_all(&up).unwrap();
+        let rust = Signed { version: "9.9.9".into(), file: "J.zip".into(), size: 10, sha256: hex_sha(b"0123456789") };
+        let part = up.join(format!("download-{}.part", &rust.sha256[..16]));
+        let client = reqwest::Client::new();
+        // The server honours the range: only the rest is sent.
+        std::fs::write(&part, b"01234").unwrap();
+        std::fs::write(up.join("download.part"), b"old").unwrap();
+        let (url, seen) = serve_once("206 Partial Content\r\nContent-Range: bytes 5-9/10", b"56789");
+        assert_eq!(std::fs::read(download(&client, &url, &rust, &up).await.unwrap()).unwrap(), b"0123456789");
+        assert!(seen.join().unwrap().contains("range: bytes=5-"));
+        assert!(!up.join("download.part").exists());
+        // The server ignores the range and answers 200: start over, not appended.
+        std::fs::write(&part, b"01234").unwrap();
+        let (url, seen) = serve_once("200 OK", b"0123456789");
+        assert_eq!(std::fs::read(download(&client, &url, &rust, &up).await.unwrap()).unwrap(), b"0123456789");
+        seen.join().unwrap();
+        // A carried-on file that does not match the signed hash is thrown away.
+        std::fs::write(&part, b"XXXXX").unwrap();
+        let (url, seen) = serve_once("206 Partial Content\r\nContent-Range: bytes 5-9/10", b"56789");
+        assert!(download(&client, &url, &rust, &up).await.is_err());
+        assert!(!part.exists());
+        seen.join().unwrap();
+        // A short answer is kept for next time.
+        let (url, seen) = serve_once("200 OK", b"0123");
+        assert!(download(&client, &url, &rust, &up).await.is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), b"0123");
+        seen.join().unwrap();
+        let _ = std::fs::remove_dir_all(&up);
     }
 
     #[test]
